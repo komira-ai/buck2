@@ -26,6 +26,7 @@ use super::InjectHeadersInterceptor;
 use super::InstanceName;
 use super::RECapabilities;
 use super::REClient;
+use super::reattach::ReattachPolicy;
 use super::stand_in;
 use super::stand_in::FarmConfig;
 use super::stand_in::WaitMode;
@@ -69,6 +70,16 @@ fn farm(action: Duration, progress: Option<Duration>, wait: WaitMode) -> FarmCon
 }
 
 fn client(network: &stand_in::Network, keepalive: (u64, u64)) -> REClient {
+    client_with(network, keepalive, ReattachPolicy::default())
+}
+
+fn client_with(
+    network: &stand_in::Network,
+    keepalive: (u64, u64),
+    reattach: ReattachPolicy,
+) -> REClient {
+    let mut runtime_opts = test_re_runtime_opts();
+    runtime_opts.reattach = reattach;
     let pool = ChannelPool::new(
         PoolConfig {
             min_connections: 1,
@@ -78,7 +89,7 @@ fn client(network: &stand_in::Network, keepalive: (u64, u64)) -> REClient {
         ChannelConfig::stand_in(network.clone(), keepalive.0, keepalive.1),
     );
     REClient::new(
-        test_re_runtime_opts(),
+        runtime_opts,
         RECapabilities {
             // Every blob of these tests goes through ByteStream.
             max_total_batch_size: 8,
@@ -546,4 +557,88 @@ async fn upload_survives_silent_death() -> anyhow::Result<()> {
         "keepalive bound"
     );
     Ok(())
+}
+
+/// With no attempts allowed, the first loss fails the execution, with the
+/// same line.
+#[tokio::test(start_paused = true)]
+async fn execution_fails_at_the_first_loss_without_attempts() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), Some(PROGRESS), WaitMode::Answer),
+        Vec::new(),
+    );
+    let policy = ReattachPolicy {
+        attempts: 0,
+        ..ReattachPolicy::default()
+    };
+    let client = client_with(&network, DEFAULT_KEEPALIVE, policy);
+    let reader = start_execution(&client).await?;
+
+    tokio::time::sleep(Duration::from_secs(95)).await;
+    network.cut();
+    let seen = finish(reader).await;
+
+    let (_, last) = seen.last().expect("the stream ended");
+    let Event::Failed(message) = last else {
+        panic!("the execution did not fail: {seen:?}");
+    };
+    assert!(
+        message.contains("0 attempts to re-attach failed"),
+        "the error gives the attempts: {message}"
+    );
+    assert!(
+        message.contains(FARM),
+        "the error names the farm: {message}"
+    );
+    assert_eq!(farm.wait_calls().len(), 0);
+    Ok(())
+}
+
+/// With the progress bound off, a stream that fails with a transport error
+/// is still re-attached.
+#[tokio::test(start_paused = true)]
+async fn execution_reattaches_after_an_error_without_the_progress_bound() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), Some(PROGRESS), WaitMode::Answer),
+        Vec::new(),
+    );
+    let policy = ReattachPolicy {
+        progress_timeout: None,
+        ..ReattachPolicy::default()
+    };
+    let client = client_with(&network, DEFAULT_KEEPALIVE, policy);
+    let reader = start_execution(&client).await?;
+
+    tokio::time::sleep(Duration::from_secs(95)).await;
+    network.cut();
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert_eq!(farm.execute_calls().len(), 1);
+    assert_eq!(farm.wait_calls().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn reattach_policy_from_config() {
+    assert_eq!(
+        ReattachPolicy::from_config(None, None, None),
+        ReattachPolicy {
+            progress_timeout: Some(Duration::from_secs(60)),
+            attempts: 10,
+            timeout: Duration::from_secs(300),
+        }
+    );
+    assert_eq!(
+        ReattachPolicy::from_config(Some(0), Some(3), Some(120)),
+        ReattachPolicy {
+            progress_timeout: None,
+            attempts: 3,
+            timeout: Duration::from_secs(120),
+        }
+    );
+    assert_eq!(
+        ReattachPolicy::from_config(Some(45), None, None).progress_timeout,
+        Some(Duration::from_secs(45))
+    );
 }

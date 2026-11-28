@@ -66,7 +66,6 @@ use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_reque
 use re_grpc_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::compressor;
 use re_grpc_proto::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
-use re_grpc_proto::build::bazel::remote::execution::v2::execution_client::ExecutionClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_stage;
 use re_grpc_proto::google::bytestream::ReadRequest;
 use re_grpc_proto::google::bytestream::ReadResponse;
@@ -103,8 +102,13 @@ use crate::response::*;
 
 #[cfg(test)]
 mod dead_connection_tests;
+mod reattach;
 #[cfg(test)]
 pub(crate) mod stand_in;
+
+use reattach::ExecutionCalls;
+use reattach::OperationWatch;
+use reattach::ReattachPolicy;
 
 const DEFAULT_MAX_TOTAL_BATCH_SIZE: usize = 4 * 1000 * 1000;
 
@@ -198,6 +202,8 @@ pub struct RERuntimeOpts {
     find_missing_blobs_batch_size: usize,
     /// Whether to request zstd-compressed `BatchReadBlobs` responses (server supports zstd).
     batch_read_zstd: bool,
+    /// How to follow an execution whose stream is lost.
+    reattach: ReattachPolicy,
 }
 
 struct InstanceName(Option<String>);
@@ -356,6 +362,11 @@ impl REClientBuilder {
                 batch_read_zstd: capabilities
                     .supported_compressors
                     .contains(&Compressor::Zstd),
+                reattach: ReattachPolicy::from_config(
+                    opts.execute_progress_timeout_secs,
+                    opts.execute_reattach_attempts,
+                    opts.execute_reattach_timeout_secs,
+                ),
             },
             capabilities,
             instance_name,
@@ -502,7 +513,7 @@ impl FindMissingCache {
 
 pub struct REClient {
     runtime_opts: RERuntimeOpts,
-    pool: ChannelPool,
+    pool: Arc<ChannelPool>,
     capabilities: RECapabilities,
     instance_name: InstanceName,
     // buck2 calls find_missing for same blobs
@@ -715,7 +726,7 @@ impl REClient {
         let cas_ttl_secs = runtime_opts.cas_ttl_secs;
         REClient {
             runtime_opts,
-            pool,
+            pool: Arc::new(pool),
             capabilities,
             instance_name,
             find_missing_cache: Mutex::new(FindMissingCache {
@@ -826,31 +837,34 @@ impl REClient {
 
         let cas_ttl_secs = self.runtime_opts.cas_ttl_secs;
 
-        let stream = retry(|| async {
-            let stream = self
-                .execution_client()
-                .await?
-                .execute(with_re_metadata(
-                    GExecuteRequest {
-                        instance_name: self.instance_name.as_str().to_owned(),
-                        skip_cache_lookup: execute_request.skip_cache_lookup,
-                        execution_policy: Some(ExecutionPolicy { priority }),
-                        results_cache_policy: Some(ResultsCachePolicy { priority: 0 }),
-                        action_digest: Some(action_digest.clone()),
-                        ..Default::default()
-                    },
-                    metadata,
-                    self.runtime_opts.use_fbcode_metadata,
-                ))
-                .await?
-                .into_inner();
-            anyhow::Ok(stream)
-        })
-        .await?;
+        let calls = ExecutionCalls {
+            pool: self.pool.dupe(),
+            address: self.engine_address.clone(),
+            interceptor: self.interceptor.dupe(),
+            headers: with_re_metadata((), metadata, self.runtime_opts.use_fbcode_metadata)
+                .into_parts()
+                .0,
+            request: GExecuteRequest {
+                instance_name: self.instance_name.as_str().to_owned(),
+                skip_cache_lookup: execute_request.skip_cache_lookup,
+                execution_policy: Some(ExecutionPolicy { priority }),
+                results_cache_policy: Some(ResultsCachePolicy { priority: 0 }),
+                action_digest: Some(action_digest),
+                ..Default::default()
+            },
+        };
+        let attached = retry(|| calls.execute()).await?;
+        // Follows the operation when its stream is lost, by re-attaching to it.
+        let watch = OperationWatch::new(
+            calls,
+            self.runtime_opts.reattach,
+            execute_request.action_digest.to_string(),
+            attached,
+        );
 
-        let stream = futures::stream::try_unfold(stream, move |mut stream| async move {
-            let msg = match stream
-                .try_next()
+        let stream = futures::stream::try_unfold(watch, move |mut watch| async move {
+            let msg = match watch
+                .next()
                 .await
                 .context("RE channel error")
                 .map_err(normalize_re_error)?
@@ -924,7 +938,7 @@ impl REClient {
                 }
             };
 
-            anyhow::Ok(Some((status, stream)))
+            anyhow::Ok(Some((status, watch)))
         });
 
         // We fill in the action digest a little later here. We do it this way so we don't have to
@@ -1209,14 +1223,6 @@ impl REClient {
             ByteStreamClient::new(InterceptedService::new(channel, self.interceptor.dupe()))
                 .max_decoding_message_size(self.max_decoding_msg_size),
         )
-    }
-
-    async fn execution_client(&self) -> anyhow::Result<ExecutionClient<GrpcService>> {
-        let channel = self.pool.get(&self.engine_address).await?;
-        Ok(ExecutionClient::new(InterceptedService::new(
-            channel,
-            self.interceptor.dupe(),
-        )))
     }
 
     async fn action_cache_client(&self) -> anyhow::Result<ActionCacheClient<GrpcService>> {
@@ -2050,6 +2056,7 @@ mod tests {
             cas_ttl_secs: 0,
             find_missing_blobs_batch_size: 100,
             batch_read_zstd: false,
+            reattach: ReattachPolicy::default(),
         }
     }
 
