@@ -494,6 +494,15 @@ pub struct Buck2OssReConfiguration {
     pub grpc_keepalive_timeout_secs: Option<u64>,
     /// Whether to send HTTP/2 pings when connection is idle.
     pub grpc_keepalive_while_idle: Option<bool>,
+    /// Seconds an `Execute` (or `WaitExecution`) stream may go without a message before the
+    /// client takes it for lost and re-attaches to the operation with `WaitExecution`. 0 turns
+    /// this bound off; a stream that fails with a transport error is re-attached either way.
+    pub execute_progress_timeout_secs: Option<u64>,
+    /// How many attempts to re-attach to an operation may fail in a row before its action fails.
+    pub execute_reattach_attempts: Option<u32>,
+    /// Seconds the client keeps trying to re-attach to an operation, counted from its last
+    /// message, before its action fails.
+    pub execute_reattach_timeout_secs: Option<u64>,
     /// Maximum number of concurrent execution requests.
     pub execution_concurrency_limit: Option<usize>,
     /// Minimum number of HTTP/2 connections per host in the connection pool.
@@ -622,6 +631,18 @@ impl Buck2OssReConfiguration {
             grpc_keepalive_while_idle: legacy_config.parse(BuckconfigKeyRef {
                 section: BUCK2_RE_CLIENT_CFG_SECTION,
                 property: "grpc_keepalive_while_idle",
+            })?,
+            execute_progress_timeout_secs: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "execute_progress_timeout_secs",
+            })?,
+            execute_reattach_attempts: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "execute_reattach_attempts",
+            })?,
+            execute_reattach_timeout_secs: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "execute_reattach_timeout_secs",
             })?,
             execution_concurrency_limit: legacy_config.parse(BuckconfigKeyRef {
                 section: BUCK2_RE_CLIENT_CFG_SECTION,

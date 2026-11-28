@@ -38,6 +38,21 @@ Keys supported include:
   interpolation syntax ($VAR). They will be substituted before reading the file.
 - `instance_name` - an instance name to pass on execution, action cache, and CAS
   requests.
+- `execute_progress_timeout_secs` - how long, in seconds, the stream of a remote
+  execution may go without a message before buck2 takes it for lost (default
+  60; 0 turns this bound off). A lost stream, or one that fails with a transport
+  error, is re-attached to its operation with `WaitExecution`, so the action is
+  not run again; an attempt that hears nothing is followed by one on a new
+  connection. Only an operation the server no longer knows, or a server without
+  `WaitExecution`, gets the `Execute` sent again. Servers commonly send each
+  open stream its operation every 30 s, and `WaitExecution` answers at once, so
+  on a live connection this bound costs at most one quick call per bound.
+- `execute_reattach_attempts` - how many attempts to re-attach may fail in a row
+  before the action fails (default 10; 0 fails it at the first loss).
+- `execute_reattach_timeout_secs` - how long, in seconds from the last message
+  of a remote execution, buck2 keeps trying to re-attach to it before the action
+  fails (default 300). The error names the server's address and how long it was
+  silent.
 
 Buck2 uses `SHA256` for all its hashing by default. If your RE engine requires
 something else, this can be configured in `.buckconfig` as follows:

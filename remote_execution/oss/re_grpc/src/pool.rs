@@ -13,6 +13,8 @@ use std::env::VarError;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -57,6 +59,18 @@ pub struct ChannelConfig {
     grpc_keepalive_time_secs: Option<u64>,
     grpc_keepalive_timeout_secs: Option<u64>,
     grpc_keepalive_while_idle: Option<bool>,
+    transport: Transport,
+}
+
+/// How a channel reaches its host.
+#[derive(Clone)]
+enum Transport {
+    /// TCP, the only transport outside of tests.
+    Tcp,
+    /// In-memory connections of a test's stand-in network, which a test can
+    /// cut without closing them.
+    #[cfg(test)]
+    StandIn(crate::client::stand_in::Network),
 }
 
 fn substitute_env_vars(s: &str) -> anyhow::Result<String> {
@@ -101,7 +115,25 @@ impl ChannelConfig {
             grpc_keepalive_time_secs: opts.grpc_keepalive_time_secs,
             grpc_keepalive_timeout_secs: opts.grpc_keepalive_timeout_secs,
             grpc_keepalive_while_idle: opts.grpc_keepalive_while_idle,
+            transport: Transport::Tcp,
         })
+    }
+
+    /// A plain-text configuration whose channels connect through a test's
+    /// stand-in network, with the given HTTP/2 keepalive interval and timeout.
+    #[cfg(test)]
+    pub(crate) fn stand_in(
+        network: crate::client::stand_in::Network,
+        keepalive_time_secs: u64,
+        keepalive_timeout_secs: u64,
+    ) -> Self {
+        Self {
+            tls_config: None,
+            grpc_keepalive_time_secs: Some(keepalive_time_secs),
+            grpc_keepalive_timeout_secs: Some(keepalive_timeout_secs),
+            grpc_keepalive_while_idle: None,
+            transport: Transport::StandIn(network),
+        }
     }
 
     async fn create_tls_config(opts: &Buck2OssReConfiguration) -> anyhow::Result<ClientTlsConfig> {
@@ -203,7 +235,15 @@ fn create_endpoint(
 }
 
 /// Create a lazy channel from an endpoint.
-fn channel_from_endpoint(endpoint: &tonic::transport::Endpoint) -> Channel {
+fn channel_from_endpoint(endpoint: &tonic::transport::Endpoint, transport: &Transport) -> Channel {
+    match transport {
+        Transport::Tcp => tcp_channel_from_endpoint(endpoint),
+        #[cfg(test)]
+        Transport::StandIn(network) => endpoint.connect_with_connector_lazy(network.connector()),
+    }
+}
+
+fn tcp_channel_from_endpoint(endpoint: &tonic::transport::Endpoint) -> Channel {
     // Since we are creating the HttpConnector ourselves, any TCP
     // settings (tcp_nodelay, tcp_keepalive, connect_timeout), need to
     // be set here instead of on the endpoint
@@ -218,7 +258,7 @@ fn channel_from_endpoint(endpoint: &tonic::transport::Endpoint) -> Channel {
 
 pub fn create_channel(config: &ChannelConfig, address: &str) -> Result<Channel, anyhow::Error> {
     let endpoint = create_endpoint(config, address)?;
-    Ok(channel_from_endpoint(&endpoint))
+    Ok(channel_from_endpoint(&endpoint, &config.transport))
 }
 
 /// A response body wrapper that holds a semaphore permit until the body is fully consumed or dropped.
@@ -270,15 +310,34 @@ pub struct PooledChannel {
     channel: Channel,
     semaphore: PollSemaphore,
     permit: Option<OwnedSemaphorePermit>,
+    id: ChannelId,
+}
+
+/// Names one channel of a pool, so that a caller who finds it dead can have
+/// it replaced (see [`ChannelPool::replace`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChannelId(u64);
+
+impl ChannelId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 impl PooledChannel {
-    fn new(channel: Channel, semaphore: Arc<Semaphore>) -> Self {
+    fn new(state: &PooledChannelState) -> Self {
         Self {
-            channel,
-            semaphore: PollSemaphore::new(semaphore),
+            channel: state.channel.clone(),
+            semaphore: PollSemaphore::new(state.semaphore.clone()),
             permit: None,
+            id: state.id,
         }
+    }
+
+    /// The pool's name for this channel.
+    pub(crate) fn id(&self) -> ChannelId {
+        self.id
     }
 }
 
@@ -288,6 +347,7 @@ impl Clone for PooledChannel {
             channel: self.channel.clone(),
             semaphore: self.semaphore.clone(),
             permit: None,
+            id: self.id,
         }
     }
 }
@@ -329,6 +389,7 @@ impl Service<http::Request<tonic::body::Body>> for PooledChannel {
 struct PooledChannelState {
     channel: Channel,
     semaphore: Arc<Semaphore>,
+    id: ChannelId,
 }
 
 impl PooledChannelState {
@@ -336,6 +397,7 @@ impl PooledChannelState {
         Self {
             channel,
             semaphore: Arc::new(Semaphore::new(max_streams)),
+            id: ChannelId::next(),
         }
     }
 
@@ -361,6 +423,7 @@ impl HostPoolInner {
 struct HostPool {
     inner: Mutex<HostPoolInner>,
     endpoint: tonic::transport::Endpoint,
+    transport: Transport,
     max_connections: usize,
     max_concurrency_per_connection: usize,
 }
@@ -368,13 +431,14 @@ struct HostPool {
 impl HostPool {
     fn new(
         endpoint: tonic::transport::Endpoint,
+        transport: Transport,
         min_connections: usize,
         max_connections: usize,
         max_concurrency_per_connection: usize,
     ) -> Self {
         let channel_states: Vec<_> = (0..min_connections)
             .map(|_| {
-                let channel = channel_from_endpoint(&endpoint);
+                let channel = channel_from_endpoint(&endpoint, &transport);
                 PooledChannelState::new(channel, max_concurrency_per_connection)
             })
             .collect();
@@ -385,6 +449,7 @@ impl HostPool {
                 next_index: 0,
             }),
             endpoint,
+            transport,
             max_connections,
             max_concurrency_per_connection,
         }
@@ -404,15 +469,15 @@ impl HostPool {
         for _ in 0..num_channels {
             let state = inner.next_channel();
             if state.has_capacity() {
-                return PooledChannel::new(state.channel.clone(), state.semaphore.clone());
+                return PooledChannel::new(state);
             }
         }
 
         // All channels at capacity - create new if allowed
         if num_channels < self.max_connections {
-            let channel = channel_from_endpoint(&self.endpoint);
+            let channel = channel_from_endpoint(&self.endpoint, &self.transport);
             let state = PooledChannelState::new(channel, self.max_concurrency_per_connection);
-            let pooled = PooledChannel::new(state.channel.clone(), state.semaphore.clone());
+            let pooled = PooledChannel::new(&state);
             inner.channels.push(state);
 
             return pooled;
@@ -420,7 +485,16 @@ impl HostPool {
 
         // At max channels - just return next one, back-pressure happens in poll_ready
         let state = inner.next_channel();
-        PooledChannel::new(state.channel.clone(), state.semaphore.clone())
+        PooledChannel::new(state)
+    }
+
+    /// Replaces the channel `id` with a new one, if it is still in the pool.
+    async fn replace(&self, id: ChannelId) {
+        let mut inner = self.inner.lock().await;
+        if let Some(state) = inner.channels.iter_mut().find(|state| state.id == id) {
+            let channel = channel_from_endpoint(&self.endpoint, &self.transport);
+            *state = PooledChannelState::new(channel, self.max_concurrency_per_connection);
+        }
     }
 }
 
@@ -458,6 +532,7 @@ impl ChannelPool {
                         .with_context(|| format!("Failed to create endpoint for {}", address))?;
                     let host_pool = HostPool::new(
                         endpoint,
+                        self.channel_config.transport.clone(),
                         self.config.min_connections,
                         self.config.max_connections,
                         self.config.max_concurrency_per_connection,
@@ -468,6 +543,20 @@ impl ChannelPool {
         };
 
         Ok(host_pool.get().await)
+    }
+
+    /// Replaces the channel `id` to `address` with a new one, whose
+    /// connection is made on first use, if that channel is still in the pool.
+    ///
+    /// For a channel whose connection is dead but not yet closed (an HTTP/2
+    /// keepalive has not run out yet): requests already on it keep it until
+    /// they end, and new requests get the new one. Replacing a channel that
+    /// another caller replaced already does nothing.
+    pub(crate) async fn replace(&self, address: &str, id: ChannelId) {
+        let host_pool = self.pools.lock().await.get(address).cloned();
+        if let Some(host_pool) = host_pool {
+            host_pool.replace(id).await;
+        }
     }
 }
 

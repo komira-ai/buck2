@@ -66,7 +66,6 @@ use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_reque
 use re_grpc_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::compressor;
 use re_grpc_proto::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
-use re_grpc_proto::build::bazel::remote::execution::v2::execution_client::ExecutionClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_stage;
 use re_grpc_proto::google::bytestream::ReadRequest;
 use re_grpc_proto::google::bytestream::ReadResponse;
@@ -100,6 +99,16 @@ use crate::pool::PooledChannel;
 use crate::pool::create_channel;
 use crate::request::*;
 use crate::response::*;
+
+#[cfg(test)]
+mod dead_connection_tests;
+mod reattach;
+#[cfg(test)]
+pub(crate) mod stand_in;
+
+use reattach::ExecutionCalls;
+use reattach::OperationWatch;
+use reattach::ReattachPolicy;
 
 const DEFAULT_MAX_TOTAL_BATCH_SIZE: usize = 4 * 1000 * 1000;
 
@@ -193,6 +202,8 @@ pub struct RERuntimeOpts {
     find_missing_blobs_batch_size: usize,
     /// Whether to request zstd-compressed `BatchReadBlobs` responses (server supports zstd).
     batch_read_zstd: bool,
+    /// How to follow an execution whose stream is lost.
+    reattach: ReattachPolicy,
 }
 
 struct InstanceName(Option<String>);
@@ -351,6 +362,11 @@ impl REClientBuilder {
                 batch_read_zstd: capabilities
                     .supported_compressors
                     .contains(&Compressor::Zstd),
+                reattach: ReattachPolicy::from_config(
+                    opts.execute_progress_timeout_secs,
+                    opts.execute_reattach_attempts,
+                    opts.execute_reattach_timeout_secs,
+                ),
             },
             capabilities,
             instance_name,
@@ -497,7 +513,7 @@ impl FindMissingCache {
 
 pub struct REClient {
     runtime_opts: RERuntimeOpts,
-    pool: ChannelPool,
+    pool: Arc<ChannelPool>,
     capabilities: RECapabilities,
     instance_name: InstanceName,
     // buck2 calls find_missing for same blobs
@@ -601,19 +617,35 @@ fn is_transient_io_error(err: &std::io::Error) -> bool {
 /// surfaces as an `io::Error` somewhere in the chain, which we catch above.
 /// Non-transient transport errors (TLS handshake, invalid URI) do not have
 /// an `io::Error` source, so they correctly do not retry.
+///
+/// A `tonic::Status` wrapped in an `io::Error` counts too: a ByteStream read
+/// reaches us through a `StreamReader`, which wraps the stream's errors so,
+/// and `io::Error::source()` skips the wrapped error itself.
 fn is_retryable(err: &anyhow::Error) -> bool {
-    for cause in err.chain() {
-        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
-            match status.code() {
-                tonic::Code::Unavailable
+    fn is_transient_status(status: &tonic::Status) -> bool {
+        matches!(
+            status.code(),
+            tonic::Code::Unavailable
                 | tonic::Code::ResourceExhausted
                 | tonic::Code::Aborted
-                | tonic::Code::Cancelled => return true,
-                _ => {}
+                | tonic::Code::Cancelled
+        )
+    }
+
+    for cause in err.chain() {
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            if is_transient_status(status) {
+                return true;
             }
         }
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             if is_transient_io_error(io_err) {
+                return true;
+            }
+            let wrapped = io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<tonic::Status>());
+            if wrapped.is_some_and(is_transient_status) {
                 return true;
             }
         }
@@ -627,6 +659,31 @@ fn is_retryable(err: &anyhow::Error) -> bool {
     }
     false
 }
+
+/// Returns true if the request that failed with `err` was never sent.
+///
+/// hyper fails a request with `Canceled` ("connection closed") when the
+/// request is still queued in a connection's dispatcher as that connection
+/// goes away: after a GOAWAY (which the dispatcher notices only when the next
+/// request wakes it, so it is that request that is dropped) or when the
+/// connection closes. Nothing of such a request reached the server, so it is
+/// safe to send again on another connection, whatever the call.
+fn is_unsent(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|e| e.is_canceled())
+    })
+}
+
+/// How many times in a row a request that was never sent (see `is_unsent`)
+/// is sent again at once, beyond the attempts for errors the server saw.
+///
+/// After a GOAWAY each pooled channel whose connection got it drops the next
+/// request it is handed, once, and then connects anew; the pool hands
+/// requests out round-robin. So a front-end update can drop one request per
+/// pooled channel (100 at most by default) before one goes through.
+pub(crate) const MAX_UNSENT_RESENDS: u32 = 256;
 
 /// Attaches an RE classification to gRPC errors, preserving the original chain
 /// and any existing `REClientError` classification.
@@ -660,6 +717,9 @@ fn normalize_re_error(err: anyhow::Error) -> anyhow::Error {
 /// attempts with exponential backoff (100ms, 200ms, 400ms, 800ms — capped at
 /// 5s) plus 0–50ms of jitter to avoid synchronized retry storms across
 /// concurrent in-flight requests.
+///
+/// A request that was never sent (see `is_unsent`) is sent again at once
+/// and does not use up an attempt, up to `MAX_UNSENT_RESENDS` times.
 async fn retry<F, Fut, T>(f: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
@@ -672,9 +732,15 @@ where
     const MAX_DELAY: Duration = Duration::from_secs(5);
 
     let mut delay = INITIAL_DELAY;
-    for attempt in 1..=MAX_ATTEMPTS {
+    let mut unsent = 0;
+    let mut attempt = 1;
+    loop {
         match f().await {
             Ok(v) => return Ok(v),
+            Err(e) if is_unsent(&e) && unsent < MAX_UNSENT_RESENDS => {
+                unsent += 1;
+                tracing::debug!("Request was never sent, sending it again: {:#}", e);
+            }
             Err(e) if is_retryable(&e) && attempt < MAX_ATTEMPTS => {
                 let jitter = Duration::from_millis(rand::rng().random_range(0..50));
                 let sleep_for = delay + jitter;
@@ -687,11 +753,11 @@ where
                 );
                 tokio::time::sleep(sleep_for).await;
                 delay = (delay * 2).min(MAX_DELAY);
+                attempt += 1;
             }
             Err(e) => return Err(normalize_re_error(e)),
         }
     }
-    unreachable!()
 }
 
 impl REClient {
@@ -710,7 +776,7 @@ impl REClient {
         let cas_ttl_secs = runtime_opts.cas_ttl_secs;
         REClient {
             runtime_opts,
-            pool,
+            pool: Arc::new(pool),
             capabilities,
             instance_name,
             find_missing_cache: Mutex::new(FindMissingCache {
@@ -821,31 +887,34 @@ impl REClient {
 
         let cas_ttl_secs = self.runtime_opts.cas_ttl_secs;
 
-        let stream = retry(|| async {
-            let stream = self
-                .execution_client()
-                .await?
-                .execute(with_re_metadata(
-                    GExecuteRequest {
-                        instance_name: self.instance_name.as_str().to_owned(),
-                        skip_cache_lookup: execute_request.skip_cache_lookup,
-                        execution_policy: Some(ExecutionPolicy { priority }),
-                        results_cache_policy: Some(ResultsCachePolicy { priority: 0 }),
-                        action_digest: Some(action_digest.clone()),
-                        ..Default::default()
-                    },
-                    metadata,
-                    self.runtime_opts.use_fbcode_metadata,
-                ))
-                .await?
-                .into_inner();
-            anyhow::Ok(stream)
-        })
-        .await?;
+        let calls = ExecutionCalls {
+            pool: self.pool.dupe(),
+            address: self.engine_address.clone(),
+            interceptor: self.interceptor.dupe(),
+            headers: with_re_metadata((), metadata, self.runtime_opts.use_fbcode_metadata)
+                .into_parts()
+                .0,
+            request: GExecuteRequest {
+                instance_name: self.instance_name.as_str().to_owned(),
+                skip_cache_lookup: execute_request.skip_cache_lookup,
+                execution_policy: Some(ExecutionPolicy { priority }),
+                results_cache_policy: Some(ResultsCachePolicy { priority: 0 }),
+                action_digest: Some(action_digest),
+                ..Default::default()
+            },
+        };
+        let attached = retry(|| calls.execute()).await?;
+        // Follows the operation when its stream is lost, by re-attaching to it.
+        let watch = OperationWatch::new(
+            calls,
+            self.runtime_opts.reattach,
+            execute_request.action_digest.to_string(),
+            attached,
+        );
 
-        let stream = futures::stream::try_unfold(stream, move |mut stream| async move {
-            let msg = match stream
-                .try_next()
+        let stream = futures::stream::try_unfold(watch, move |mut watch| async move {
+            let msg = match watch
+                .next()
                 .await
                 .context("RE channel error")
                 .map_err(normalize_re_error)?
@@ -919,7 +988,7 @@ impl REClient {
                 }
             };
 
-            anyhow::Ok(Some((status, stream)))
+            anyhow::Ok(Some((status, watch)))
         });
 
         // We fill in the action digest a little later here. We do it this way so we don't have to
@@ -1204,14 +1273,6 @@ impl REClient {
             ByteStreamClient::new(InterceptedService::new(channel, self.interceptor.dupe()))
                 .max_decoding_message_size(self.max_decoding_msg_size),
         )
-    }
-
-    async fn execution_client(&self) -> anyhow::Result<ExecutionClient<GrpcService>> {
-        let channel = self.pool.get(&self.engine_address).await?;
-        Ok(ExecutionClient::new(InterceptedService::new(
-            channel,
-            self.interceptor.dupe(),
-        )))
     }
 
     async fn action_cache_client(&self) -> anyhow::Result<ActionCacheClient<GrpcService>> {
@@ -2045,6 +2106,7 @@ mod tests {
             cas_ttl_secs: 0,
             find_missing_blobs_batch_size: 100,
             batch_read_zstd: false,
+            reattach: ReattachPolicy::default(),
         }
     }
 
