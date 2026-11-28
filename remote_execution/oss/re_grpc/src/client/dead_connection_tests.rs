@@ -66,6 +66,7 @@ fn farm(action: Duration, progress: Option<Duration>, wait: WaitMode) -> FarmCon
         progress,
         wait,
         lose_execute_streams: false,
+        read_ends_unavailable: false,
     }
 }
 
@@ -78,12 +79,22 @@ fn client_with(
     keepalive: (u64, u64),
     reattach: ReattachPolicy,
 ) -> REClient {
+    client_with_pool(network, keepalive, reattach, 1)
+}
+
+/// A client whose pool holds `connections` channels to the farm.
+fn client_with_pool(
+    network: &stand_in::Network,
+    keepalive: (u64, u64),
+    reattach: ReattachPolicy,
+    connections: usize,
+) -> REClient {
     let mut runtime_opts = test_re_runtime_opts();
     runtime_opts.reattach = reattach;
     let pool = ChannelPool::new(
         PoolConfig {
-            min_connections: 1,
-            max_connections: 1,
+            min_connections: connections,
+            max_connections: connections,
             max_concurrency_per_connection: 100,
         },
         ChannelConfig::stand_in(network.clone(), keepalive.0, keepalive.1),
@@ -91,7 +102,8 @@ fn client_with(
     REClient::new(
         runtime_opts,
         RECapabilities {
-            // Every blob of these tests goes through ByteStream.
+            // Blobs of 8 bytes or more go through ByteStream, smaller ones
+            // through BatchReadBlobs.
             max_total_batch_size: 8,
             supported_compressors: Vec::new(),
         },
@@ -641,4 +653,150 @@ fn reattach_policy_from_config() {
         ReattachPolicy::from_config(Some(45), None, None).progress_timeout,
         Some(Duration::from_secs(45))
     );
+}
+
+/// How many channels the pool of the front-end update tests holds: more than
+/// the 5 attempts that `retry` gives an error the server saw.
+const UPDATE_CHANNELS: usize = 8;
+
+/// Opens one Execute on each of the pool's channels, each of a long action
+/// whose stream stays open, then updates the farm's front end: the old server
+/// sends GOAWAY on every connection and keeps serving those streams. Each of
+/// these connections now drops, unsent, the next request handed to it.
+async fn connections_told_to_go_away(
+    network: &stand_in::Network,
+    farm: &stand_in::Farm,
+    client: &REClient,
+) -> anyhow::Result<Vec<BoxStream<'static, anyhow::Result<ExecuteWithProgressResponse>>>> {
+    let mut streams = Vec::new();
+    for _ in 0..UPDATE_CHANNELS {
+        let mut stream = client
+            .execute_with_progress(&RemoteExecutionMetadata::default(), execute_request())
+            .await?;
+        stream.next().await.expect("a first message")?;
+        streams.push(stream);
+    }
+    assert_eq!(
+        network.connections(),
+        UPDATE_CHANNELS,
+        "one connection each"
+    );
+    stand_in::update(network, farm);
+    // Lets every connection take its GOAWAY in.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(streams)
+}
+
+/// A BatchReadBlobs queued on connections that were just told to go away is
+/// dropped by the client unsent, once per connection: it is sent again on a
+/// new connection, the download succeeds, and the farm saw the call once.
+#[tokio::test(start_paused = true)]
+async fn batch_download_goes_through_a_front_end_update() -> anyhow::Result<()> {
+    let blob = vec![1u8, 2, 3, 4];
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(3600), Some(PROGRESS), WaitMode::Answer),
+        blob.clone(),
+    );
+    let client = client_with_pool(
+        &network,
+        DEFAULT_KEEPALIVE,
+        ReattachPolicy::default(),
+        UPDATE_CHANNELS,
+    );
+    let _streams = connections_told_to_go_away(&network, &farm, &client).await?;
+
+    let digest = TDigest {
+        hash: "12".repeat(32),
+        size_in_bytes: blob.len() as i64,
+        ..Default::default()
+    };
+    let response = tokio::time::timeout(
+        HOUR,
+        client.download(
+            &RemoteExecutionMetadata::default(),
+            DownloadRequest {
+                inlined_digests: Some(vec![digest]),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("the download was still waiting after an hour")?;
+
+    let blobs = response.inlined_blobs.expect("inlined blobs");
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(blobs[0].blob, blob);
+    assert_eq!(
+        farm.batch_read_calls(),
+        1,
+        "the dropped requests never reached the farm"
+    );
+    Ok(())
+}
+
+/// The same for opening an Execute: it is sent again until it goes out, and
+/// the farm sees it once.
+#[tokio::test(start_paused = true)]
+async fn execute_goes_through_a_front_end_update() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(3600), Some(PROGRESS), WaitMode::Answer),
+        Vec::new(),
+    );
+    let client = client_with_pool(
+        &network,
+        DEFAULT_KEEPALIVE,
+        ReattachPolicy::default(),
+        UPDATE_CHANNELS,
+    );
+    let _streams = connections_told_to_go_away(&network, &farm, &client).await?;
+    let before = farm.execute_calls().len();
+
+    let mut stream = tokio::time::timeout(
+        HOUR,
+        client.execute_with_progress(&RemoteExecutionMetadata::default(), execute_request()),
+    )
+    .await
+    .expect("the Execute was still waiting after an hour")?;
+    let first = stream.next().await.expect("a first message");
+
+    assert!(first.is_ok(), "the Execute failed");
+    assert_eq!(
+        farm.execute_calls().len(),
+        before + 1,
+        "the dropped requests never reached the farm"
+    );
+    Ok(())
+}
+
+/// A ByteStream read that the server ends with UNAVAILABLE part way, as a
+/// server stopping hard answers a call it has begun, is read again.
+#[tokio::test(start_paused = true)]
+async fn download_ended_unavailable_is_read_again() -> anyhow::Result<()> {
+    let blob: Vec<u8> = (0..64u8).collect();
+    let mut config = farm(Duration::from_secs(1), None, WaitMode::Answer);
+    config.read_ends_unavailable = true;
+    let (network, farm) = stand_in::start(config, blob.clone());
+    let client = client(&network, DEFAULT_KEEPALIVE);
+    let digest = TDigest {
+        hash: "34".repeat(32),
+        size_in_bytes: blob.len() as i64,
+        ..Default::default()
+    };
+    let response = tokio::time::timeout(
+        HOUR,
+        client.download(
+            &RemoteExecutionMetadata::default(),
+            DownloadRequest {
+                inlined_digests: Some(vec![digest]),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("the download was still waiting after an hour")?;
+
+    let blobs = response.inlined_blobs.expect("inlined blobs");
+    assert_eq!(blobs[0].blob, blob);
+    assert_eq!(farm.read_calls(), 2, "read again after UNAVAILABLE");
+    Ok(())
 }

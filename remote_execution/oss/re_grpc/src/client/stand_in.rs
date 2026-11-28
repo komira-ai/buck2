@@ -31,11 +31,26 @@ use futures::stream::BoxStream;
 use hyper_util::rt::TokioIo;
 use prost::Message;
 use re_grpc_proto::build::bazel::remote::execution::v2::ActionResult;
+use re_grpc_proto::build::bazel::remote::execution::v2::BatchReadBlobsRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::BatchReadBlobsResponse;
+use re_grpc_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsResponse;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteOperationMetadata;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteResponse;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecutedActionMetadata;
+use re_grpc_proto::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::FindMissingBlobsResponse;
+use re_grpc_proto::build::bazel::remote::execution::v2::GetTreeRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::GetTreeResponse;
+use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobResponse;
+use re_grpc_proto::build::bazel::remote::execution::v2::SplitBlobRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::SplitBlobResponse;
 use re_grpc_proto::build::bazel::remote::execution::v2::WaitExecutionRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::batch_read_blobs_response;
+use re_grpc_proto::build::bazel::remote::execution::v2::content_addressable_storage_server::ContentAddressableStorage;
+use re_grpc_proto::build::bazel::remote::execution::v2::content_addressable_storage_server::ContentAddressableStorageServer;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_server::Execution;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_server::ExecutionServer;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_stage;
@@ -55,6 +70,7 @@ use tokio::io::DuplexStream;
 use tokio::io::ReadBuf;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tonic::Status;
@@ -80,13 +96,17 @@ struct NetworkState {
     /// The farm's ends of cut connections: kept open so that the farm never
     /// sees them close, as it would not over a dead path.
     graveyard: Vec<DuplexStream>,
+    /// Where new connections go: the server instance now serving.
+    accept: Option<mpsc::UnboundedSender<DuplexStream>>,
+    /// Starts the graceful shutdown (GOAWAY) of the server instance now
+    /// serving.
+    shutdown: Option<oneshot::Sender<()>>,
 }
 
 /// The network between the client and the stand-in farm.
 #[derive(Clone)]
 pub(crate) struct Network {
     state: Arc<Mutex<NetworkState>>,
-    accept: mpsc::UnboundedSender<DuplexStream>,
 }
 
 impl Network {
@@ -121,8 +141,13 @@ impl Network {
         }
         let (client, farm) = tokio::io::duplex(64 * 1024);
         let link = Arc::new(Link::default());
-        self.state().links.push(link.clone());
-        self.accept
+        let accept = {
+            let mut state = self.state();
+            state.links.push(link.clone());
+            state.accept.clone()
+        };
+        accept
+            .ok_or_else(|| io::Error::other("the stand-in farm is not serving"))?
             .send(farm)
             .map_err(|_| io::Error::other("the stand-in farm has stopped"))?;
         Ok(TokioIo::new(LinkIo {
@@ -244,6 +269,10 @@ pub(crate) struct FarmConfig {
     /// connection stays alive and answers PINGs, the operation runs on, but
     /// that stream hears nothing more.
     pub(crate) lose_execute_streams: bool,
+    /// The first ByteStream `Read` sends one chunk and then ends with
+    /// `UNAVAILABLE`, as a server stopping hard answers a call it has begun,
+    /// instead of stalling.
+    pub(crate) read_ends_unavailable: bool,
 }
 
 struct Run {
@@ -260,6 +289,7 @@ struct FarmState {
     current: Option<Run>,
     read_calls: usize,
     write_calls: usize,
+    batch_read_calls: usize,
     /// Blobs the farm took in full from a `Write`.
     written: Vec<Vec<u8>>,
 }
@@ -301,6 +331,11 @@ impl Farm {
 
     pub(crate) fn write_calls(&self) -> usize {
         self.state().write_calls
+    }
+
+    /// `BatchReadBlobs` calls that reached the farm.
+    pub(crate) fn batch_read_calls(&self) -> usize {
+        self.state().batch_read_calls
     }
 
     pub(crate) fn written(&self) -> Vec<Vec<u8>> {
@@ -478,6 +513,14 @@ impl ByteStream for Farm {
                 })
             })
             .collect();
+        if first && self.config.read_ends_unavailable {
+            let stream = futures::stream::iter(chunks.into_iter().take(1))
+                .chain(futures::stream::once(async {
+                    Err(Status::unavailable("the server is shutting down"))
+                }))
+                .boxed();
+            return Ok(tonic::Response::new(stream));
+        }
         if first {
             // The first read sends one chunk and then stalls, so that it is
             // in flight when the test cuts the connection.
@@ -529,19 +572,71 @@ impl ByteStream for Farm {
     }
 }
 
-/// Starts a stand-in farm and returns the network that reaches it.
-pub(crate) fn start(config: FarmConfig, blob: Vec<u8>) -> (Network, Farm) {
+#[tonic::async_trait]
+impl ContentAddressableStorage for Farm {
+    type GetTreeStream = BoxStream<'static, Result<GetTreeResponse, Status>>;
+
+    async fn find_missing_blobs(
+        &self,
+        _request: tonic::Request<FindMissingBlobsRequest>,
+    ) -> Result<tonic::Response<FindMissingBlobsResponse>, Status> {
+        Err(Status::unimplemented("FindMissingBlobs is not implemented"))
+    }
+
+    async fn batch_update_blobs(
+        &self,
+        _request: tonic::Request<BatchUpdateBlobsRequest>,
+    ) -> Result<tonic::Response<BatchUpdateBlobsResponse>, Status> {
+        Err(Status::unimplemented("BatchUpdateBlobs is not implemented"))
+    }
+
+    /// Answers every digest with the farm's blob.
+    async fn batch_read_blobs(
+        &self,
+        request: tonic::Request<BatchReadBlobsRequest>,
+    ) -> Result<tonic::Response<BatchReadBlobsResponse>, Status> {
+        self.state().batch_read_calls += 1;
+        let responses = request
+            .into_inner()
+            .digests
+            .into_iter()
+            .map(|digest| batch_read_blobs_response::Response {
+                digest: Some(digest),
+                data: self.blob.to_vec(),
+                status: Some(re_grpc_proto::google::rpc::Status::default()),
+                ..Default::default()
+            })
+            .collect();
+        Ok(tonic::Response::new(BatchReadBlobsResponse { responses }))
+    }
+
+    async fn get_tree(
+        &self,
+        _request: tonic::Request<GetTreeRequest>,
+    ) -> Result<tonic::Response<Self::GetTreeStream>, Status> {
+        Err(Status::unimplemented("GetTree is not implemented"))
+    }
+
+    async fn split_blob(
+        &self,
+        _request: tonic::Request<SplitBlobRequest>,
+    ) -> Result<tonic::Response<SplitBlobResponse>, Status> {
+        Err(Status::unimplemented("SplitBlob is not implemented"))
+    }
+
+    async fn splice_blob(
+        &self,
+        _request: tonic::Request<SpliceBlobRequest>,
+    ) -> Result<tonic::Response<SpliceBlobResponse>, Status> {
+        Err(Status::unimplemented("SpliceBlob is not implemented"))
+    }
+}
+
+/// Starts a server instance of the farm: where its new connections go, and
+/// what starts its graceful shutdown.
+fn serve(farm: &Farm) -> (mpsc::UnboundedSender<DuplexStream>, oneshot::Sender<()>) {
     let (accept, accepted) = mpsc::unbounded_channel::<DuplexStream>();
-    let network = Network {
-        state: Arc::new(Mutex::new(NetworkState::default())),
-        accept,
-    };
-    let farm = Farm {
-        config,
-        state: Arc::new(Mutex::new(FarmState::default())),
-        blob: Arc::new(blob),
-        transfer_stalled: Arc::new(Notify::new()),
-    };
+    let (shutdown, shutdown_requested) = oneshot::channel::<()>();
     // The farm's ends of new connections, as the stream of accepted
     // connections a tonic server serves.
     let incoming = Box::pin(futures::stream::unfold(
@@ -553,9 +648,53 @@ pub(crate) fn start(config: FarmConfig, blob: Vec<u8>) -> (Network, Farm) {
     ));
     let router = tonic::transport::Server::builder()
         .add_service(ExecutionServer::new(farm.clone()))
-        .add_service(ByteStreamServer::new(farm.clone()));
+        .add_service(ByteStreamServer::new(farm.clone()))
+        .add_service(ContentAddressableStorageServer::new(farm.clone()));
     tokio::spawn(async move {
-        drop(router.serve_with_incoming(incoming).await);
+        drop(
+            router
+                .serve_with_incoming_shutdown(incoming, async {
+                    // A dropped sender stops it too.
+                    shutdown_requested.await.unwrap_or(());
+                })
+                .await,
+        );
     });
+    (accept, shutdown)
+}
+
+/// Starts a stand-in farm and returns the network that reaches it.
+pub(crate) fn start(config: FarmConfig, blob: Vec<u8>) -> (Network, Farm) {
+    let farm = Farm {
+        config,
+        state: Arc::new(Mutex::new(FarmState::default())),
+        blob: Arc::new(blob),
+        transfer_stalled: Arc::new(Notify::new()),
+    };
+    let (accept, shutdown) = serve(&farm);
+    let network = Network {
+        state: Arc::new(Mutex::new(NetworkState {
+            accept: Some(accept),
+            shutdown: Some(shutdown),
+            ..Default::default()
+        })),
+    };
     (network, farm)
+}
+
+/// Updates the farm's front end as a rolling update does: a new server
+/// instance takes the new connections, and the old one shuts down
+/// gracefully, sending GOAWAY on each of its connections and serving the
+/// calls already on them to their end. The farm's operations live on.
+pub(crate) fn update(network: &Network, farm: &Farm) {
+    let (accept, shutdown) = serve(farm);
+    let old = {
+        let mut state = network.state();
+        state.accept = Some(accept);
+        state.shutdown.replace(shutdown)
+    };
+    if let Some(old) = old {
+        // The old instance may have stopped already: nothing to shut down.
+        let _ = old.send(());
+    }
 }

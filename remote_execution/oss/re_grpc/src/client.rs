@@ -617,19 +617,35 @@ fn is_transient_io_error(err: &std::io::Error) -> bool {
 /// surfaces as an `io::Error` somewhere in the chain, which we catch above.
 /// Non-transient transport errors (TLS handshake, invalid URI) do not have
 /// an `io::Error` source, so they correctly do not retry.
+///
+/// A `tonic::Status` wrapped in an `io::Error` counts too: a ByteStream read
+/// reaches us through a `StreamReader`, which wraps the stream's errors so,
+/// and `io::Error::source()` skips the wrapped error itself.
 fn is_retryable(err: &anyhow::Error) -> bool {
-    for cause in err.chain() {
-        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
-            match status.code() {
-                tonic::Code::Unavailable
+    fn is_transient_status(status: &tonic::Status) -> bool {
+        matches!(
+            status.code(),
+            tonic::Code::Unavailable
                 | tonic::Code::ResourceExhausted
                 | tonic::Code::Aborted
-                | tonic::Code::Cancelled => return true,
-                _ => {}
+                | tonic::Code::Cancelled
+        )
+    }
+
+    for cause in err.chain() {
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            if is_transient_status(status) {
+                return true;
             }
         }
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             if is_transient_io_error(io_err) {
+                return true;
+            }
+            let wrapped = io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<tonic::Status>());
+            if wrapped.is_some_and(is_transient_status) {
                 return true;
             }
         }
@@ -643,6 +659,31 @@ fn is_retryable(err: &anyhow::Error) -> bool {
     }
     false
 }
+
+/// Returns true if the request that failed with `err` was never sent.
+///
+/// hyper fails a request with `Canceled` ("connection closed") when the
+/// request is still queued in a connection's dispatcher as that connection
+/// goes away: after a GOAWAY (which the dispatcher notices only when the next
+/// request wakes it, so it is that request that is dropped) or when the
+/// connection closes. Nothing of such a request reached the server, so it is
+/// safe to send again on another connection, whatever the call.
+fn is_unsent(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|e| e.is_canceled())
+    })
+}
+
+/// How many times in a row a request that was never sent (see `is_unsent`)
+/// is sent again at once, beyond the attempts for errors the server saw.
+///
+/// After a GOAWAY each pooled channel whose connection got it drops the next
+/// request it is handed, once, and then connects anew; the pool hands
+/// requests out round-robin. So a front-end update can drop one request per
+/// pooled channel (100 at most by default) before one goes through.
+pub(crate) const MAX_UNSENT_RESENDS: u32 = 256;
 
 /// Attaches an RE classification to gRPC errors, preserving the original chain
 /// and any existing `REClientError` classification.
@@ -676,6 +717,9 @@ fn normalize_re_error(err: anyhow::Error) -> anyhow::Error {
 /// attempts with exponential backoff (100ms, 200ms, 400ms, 800ms — capped at
 /// 5s) plus 0–50ms of jitter to avoid synchronized retry storms across
 /// concurrent in-flight requests.
+///
+/// A request that was never sent (see `is_unsent`) is sent again at once
+/// and does not use up an attempt, up to `MAX_UNSENT_RESENDS` times.
 async fn retry<F, Fut, T>(f: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
@@ -688,9 +732,15 @@ where
     const MAX_DELAY: Duration = Duration::from_secs(5);
 
     let mut delay = INITIAL_DELAY;
-    for attempt in 1..=MAX_ATTEMPTS {
+    let mut unsent = 0;
+    let mut attempt = 1;
+    loop {
         match f().await {
             Ok(v) => return Ok(v),
+            Err(e) if is_unsent(&e) && unsent < MAX_UNSENT_RESENDS => {
+                unsent += 1;
+                tracing::debug!("Request was never sent, sending it again: {:#}", e);
+            }
             Err(e) if is_retryable(&e) && attempt < MAX_ATTEMPTS => {
                 let jitter = Duration::from_millis(rand::rng().random_range(0..50));
                 let sleep_for = delay + jitter;
@@ -703,11 +753,11 @@ where
                 );
                 tokio::time::sleep(sleep_for).await;
                 delay = (delay * 2).min(MAX_DELAY);
+                attempt += 1;
             }
             Err(e) => return Err(normalize_re_error(e)),
         }
     }
-    unreachable!()
 }
 
 impl REClient {

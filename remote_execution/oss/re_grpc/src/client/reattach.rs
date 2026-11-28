@@ -37,7 +37,9 @@ use tonic::codegen::InterceptedService;
 use tonic::metadata::MetadataMap;
 
 use super::InjectHeadersInterceptor;
+use super::MAX_UNSENT_RESENDS;
 use super::is_retryable;
+use super::is_unsent;
 use crate::error::REClientError;
 use crate::error::TCode;
 use crate::error::TCodeReasonGroup;
@@ -138,7 +140,30 @@ impl ExecutionCalls {
         self.attach_on(channel, attach).await
     }
 
-    async fn attach_on(&self, channel: PooledChannel, attach: &Attach) -> anyhow::Result<Attached> {
+    /// Attaches on `channel`, and sends a request that was never sent (see
+    /// `is_unsent`) again at once on the pool's next channel.
+    async fn attach_on(
+        &self,
+        mut channel: PooledChannel,
+        attach: &Attach,
+    ) -> anyhow::Result<Attached> {
+        let mut unsent = 0;
+        loop {
+            match self.attach_once(channel, attach).await {
+                Err(e) if is_unsent(&e) && unsent < MAX_UNSENT_RESENDS => {
+                    unsent += 1;
+                    channel = self.pool.get(&self.address).await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn attach_once(
+        &self,
+        channel: PooledChannel,
+        attach: &Attach,
+    ) -> anyhow::Result<Attached> {
         let id = channel.id();
         let mut client =
             ExecutionClient::new(InterceptedService::new(channel, self.interceptor.dupe()));
