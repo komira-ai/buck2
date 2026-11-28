@@ -101,6 +101,11 @@ use crate::pool::create_channel;
 use crate::request::*;
 use crate::response::*;
 
+#[cfg(test)]
+mod dead_connection_tests;
+#[cfg(test)]
+pub(crate) mod stand_in;
+
 const DEFAULT_MAX_TOTAL_BATCH_SIZE: usize = 4 * 1000 * 1000;
 
 fn tdigest_to(tdigest: &TDigest) -> Digest {
