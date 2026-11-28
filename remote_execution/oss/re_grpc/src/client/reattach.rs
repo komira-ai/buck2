@@ -43,6 +43,7 @@ use crate::error::TCode;
 use crate::error::TCodeReasonGroup;
 use crate::pool::ChannelId;
 use crate::pool::ChannelPool;
+use crate::pool::PooledChannel;
 
 /// How the client follows an execution whose stream is lost. Set under
 /// `[buck2_re_client]`.
@@ -53,7 +54,7 @@ pub(crate) struct ReattachPolicy {
     /// waits as long as the stream stays open.
     pub(crate) progress_timeout: Option<Duration>,
     /// How many re-attach attempts may fail in a row before the client gives
-    /// up (`execute_reattach_attempts`).
+    /// up (`execute_reattach_attempts`); 0 gives up at the first loss.
     pub(crate) attempts: u32,
     /// How long the client keeps trying to re-attach, counted from the last
     /// message it heard (`execute_reattach_timeout_secs`).
@@ -134,6 +135,10 @@ impl ExecutionCalls {
 
     async fn attach(&self, attach: &Attach) -> anyhow::Result<Attached> {
         let channel = self.pool.get(&self.address).await?;
+        self.attach_on(channel, attach).await
+    }
+
+    async fn attach_on(&self, channel: PooledChannel, attach: &Attach) -> anyhow::Result<Attached> {
         let id = channel.id();
         let mut client =
             ExecutionClient::new(InterceptedService::new(channel, self.interceptor.dupe()));
@@ -194,6 +199,9 @@ pub(crate) struct OperationWatch {
     last_heard: Instant,
     /// Losses since the client last heard from the operation.
     losses: u32,
+    /// Attempts to re-attach that failed since the client last heard from
+    /// the operation.
+    failed_attempts: u32,
     /// The error of the last loss, for the error when the client gives up.
     last_error: Option<String>,
 }
@@ -214,6 +222,7 @@ impl OperationWatch {
             wait_supported: true,
             last_heard: Instant::now(),
             losses: 0,
+            failed_attempts: 0,
             last_error: None,
         }
     }
@@ -232,6 +241,7 @@ impl OperationWatch {
                     }
                     self.last_heard = Instant::now();
                     self.losses = 0;
+                    self.failed_attempts = 0;
                     return Ok(Some(operation));
                 }
                 Step::End => return Ok(None),
@@ -326,11 +336,15 @@ impl OperationWatch {
             Race::New(Ok(Ok((Some(Err(status)), _)))) => {
                 self.failed_attach(&attach, anyhow::Error::from(status), Some(attached))
             }
-            Race::New(Ok(Ok((None, _)))) => Step::Lost(anyhow::anyhow!(
-                "the stream re-attached to the operation ended at once"
-            )),
+            Race::New(Ok(Ok((None, _)))) => {
+                self.failed_attempts += 1;
+                Step::Lost(anyhow::anyhow!(
+                    "the stream re-attached to the operation ended at once"
+                ))
+            }
             Race::New(Ok(Err(e))) => self.failed_attach(&attach, e, Some(attached)),
             Race::New(Err(_)) => {
+                self.failed_attempts += 1;
                 // Both are silent: the connection is likely dead and not
                 // closed yet. Make the next attempt on a new one.
                 self.calls
@@ -351,16 +365,20 @@ impl OperationWatch {
             Some(name) if self.wait_supported => Attach::Wait(name.clone()),
             _ => Attach::Execute,
         };
+        let channel = match self.calls.pool.get(&self.calls.address).await {
+            Ok(channel) => channel,
+            Err(e) => return self.failed_attach(&attach, e, None),
+        };
+        let id = channel.id();
         let calls = &self.calls;
         let attempt = async {
-            let mut attached = calls.attach(&attach).await?;
+            let mut attached = calls.attach_on(channel, &attach).await?;
             let first = attached.stream.next().await;
             anyhow::Ok((first, attached))
         };
-        let result = match self.policy.progress_timeout {
-            Some(_) => tokio::time::timeout(bound, attempt).await,
-            None => Ok(attempt.await),
-        };
+        // Bounded even with the progress bound off: by what is left of the
+        // total bound.
+        let result = tokio::time::timeout(bound, attempt).await;
         match result {
             Ok(Ok((Some(Ok(operation)), attached))) => {
                 self.stream = Some(attached);
@@ -369,11 +387,20 @@ impl OperationWatch {
             Ok(Ok((Some(Err(status)), _))) => {
                 self.failed_attach(&attach, anyhow::Error::from(status), None)
             }
-            Ok(Ok((None, _))) => Step::Lost(anyhow::anyhow!(
-                "the stream re-attached to the operation ended at once"
-            )),
+            Ok(Ok((None, _))) => {
+                self.failed_attempts += 1;
+                Step::Lost(anyhow::anyhow!(
+                    "the stream re-attached to the operation ended at once"
+                ))
+            }
             Ok(Err(e)) => self.failed_attach(&attach, e, None),
-            Err(_) => Step::Lost(silent(bound)),
+            Err(_) => {
+                // Silent: its connection is likely dead and not closed yet.
+                // Make the next attempt on a new one.
+                self.failed_attempts += 1;
+                self.calls.pool.replace(&self.calls.address, id).await;
+                Step::Lost(silent(bound))
+            }
         }
     }
 
@@ -399,6 +426,7 @@ impl OperationWatch {
                 Step::Again
             }
             _ if is_retryable(&e) => {
+                self.failed_attempts += 1;
                 self.stream = old;
                 Step::Lost(e)
             }
@@ -425,7 +453,7 @@ impl OperationWatch {
     async fn lost(&mut self, e: anyhow::Error) -> anyhow::Result<()> {
         self.losses += 1;
         self.last_error = Some(format!("{e:#}"));
-        if self.losses > self.policy.attempts {
+        if self.failed_attempts >= self.policy.attempts {
             return Err(self.give_up());
         }
         let Some(left) = self.attempt_bound() else {
@@ -457,7 +485,7 @@ impl OperationWatch {
             self.action,
             self.calls.address,
             silent_secs,
-            self.losses.saturating_sub(1),
+            self.failed_attempts,
             self.last_error
                 .as_deref()
                 .unwrap_or("the stream was silent"),

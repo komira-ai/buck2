@@ -345,7 +345,7 @@ impl Farm {
                 let (mut done, first) = state?;
                 if !first {
                     let finished = async {
-                        let _ = done.wait_for(|d| *d).await;
+                        drop(done.wait_for(|d| *d).await);
                     };
                     match progress {
                         Some(interval) => {
@@ -531,7 +531,7 @@ impl ByteStream for Farm {
 
 /// Starts a stand-in farm and returns the network that reaches it.
 pub(crate) fn start(config: FarmConfig, blob: Vec<u8>) -> (Network, Farm) {
-    let (accept, mut accepted) = mpsc::unbounded_channel::<DuplexStream>();
+    let (accept, accepted) = mpsc::unbounded_channel::<DuplexStream>();
     let network = Network {
         state: Arc::new(Mutex::new(NetworkState::default())),
         accept,
@@ -555,7 +555,7 @@ pub(crate) fn start(config: FarmConfig, blob: Vec<u8>) -> (Network, Farm) {
         .add_service(ExecutionServer::new(farm.clone()))
         .add_service(ByteStreamServer::new(farm.clone()));
     tokio::spawn(async move {
-        let _ = router.serve_with_incoming(incoming).await;
+        drop(router.serve_with_incoming(incoming).await);
     });
     (network, farm)
 }

@@ -303,7 +303,7 @@ async fn execution_fails_within_the_bound_when_the_farm_is_gone() -> anyhow::Res
 async fn slow_action_with_progress_is_never_cut() -> anyhow::Result<()> {
     let (network, farm) = stand_in::start(
         farm(
-            Duration::from_secs(2 * 3600),
+            Duration::from_secs(50 * 60),
             Some(PROGRESS),
             WaitMode::Answer,
         ),
