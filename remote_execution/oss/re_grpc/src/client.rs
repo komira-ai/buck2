@@ -104,6 +104,14 @@ use crate::pool::create_channel;
 use crate::request::*;
 use crate::response::*;
 
+#[cfg(test)]
+mod dead_connection_tests;
+mod reattach;
+#[cfg(test)]
+pub(crate) mod stand_in;
+
+use reattach::ReattachPolicy;
+
 const DEFAULT_MAX_TOTAL_BATCH_SIZE: usize = 4 * 1000 * 1000;
 
 /// How long a cache that is not the engine has to give its capabilities when connecting.
@@ -192,6 +200,8 @@ pub struct RERuntimeOpts {
     find_missing_blobs_batch_size: usize,
     /// Whether to request zstd-compressed `BatchReadBlobs` responses (server supports zstd).
     batch_read_zstd: bool,
+    /// How to follow an execution whose stream is lost.
+    reattach: ReattachPolicy,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -348,6 +358,7 @@ impl REClientBuilder {
                 batch_read_zstd: capabilities
                     .supported_compressors
                     .contains(&Compressor::Zstd),
+                reattach: ReattachPolicy::from_re_config(opts),
             },
             capabilities,
             names,
@@ -667,19 +678,35 @@ fn is_transient_io_error(err: &std::io::Error) -> bool {
 /// surfaces as an `io::Error` somewhere in the chain, which we catch above.
 /// Non-transient transport errors (TLS handshake, invalid URI) do not have
 /// an `io::Error` source, so they correctly do not retry.
+///
+/// A `tonic::Status` wrapped in an `io::Error` counts too: a ByteStream read
+/// reaches us through a `StreamReader`, which wraps the stream's errors so,
+/// and `io::Error::source()` skips the wrapped error itself.
 fn is_retryable(err: &anyhow::Error) -> bool {
-    for cause in err.chain() {
-        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
-            match status.code() {
-                tonic::Code::Unavailable
+    fn is_transient_status(status: &tonic::Status) -> bool {
+        matches!(
+            status.code(),
+            tonic::Code::Unavailable
                 | tonic::Code::ResourceExhausted
                 | tonic::Code::Aborted
-                | tonic::Code::Cancelled => return true,
-                _ => {}
+                | tonic::Code::Cancelled
+        )
+    }
+
+    for cause in err.chain() {
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            if is_transient_status(status) {
+                return true;
             }
         }
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             if is_transient_io_error(io_err) {
+                return true;
+            }
+            let wrapped = io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<tonic::Status>());
+            if wrapped.is_some_and(is_transient_status) {
                 return true;
             }
         }
@@ -693,6 +720,31 @@ fn is_retryable(err: &anyhow::Error) -> bool {
     }
     false
 }
+
+/// Returns true if the request that failed with `err` was never sent.
+///
+/// hyper fails a request with `Canceled` ("connection closed") when the
+/// request is still queued in a connection's dispatcher as that connection
+/// goes away: after a GOAWAY (which the dispatcher notices only when the next
+/// request wakes it, so it is that request that is dropped) or when the
+/// connection closes. Nothing of such a request reached the server, so it is
+/// safe to send again on another connection, whatever the call.
+fn is_unsent(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|e| e.is_canceled())
+    })
+}
+
+/// How many times in a row a request that was never sent (see `is_unsent`)
+/// is sent again at once, beyond the retries for errors the server saw.
+///
+/// After a GOAWAY each pooled channel whose connection got it drops the next
+/// request it is handed, once, and then connects anew; the pool hands
+/// requests out round-robin. So a front-end update can drop one request per
+/// pooled channel (100 at most by default) before one goes through.
+const MAX_UNSENT_RESENDS: u32 = 256;
 
 /// Attaches an RE classification to gRPC errors, preserving the original chain
 /// and any existing `REClientError` classification.
@@ -739,6 +791,9 @@ fn delay_with_jitter(delay: Duration) -> Duration {
 /// attempts with exponential backoff (100ms, 200ms, 400ms, 800ms — capped at
 /// 5s) plus 0–50ms of jitter to avoid synchronized retry storms across
 /// concurrent in-flight requests.
+///
+/// A request that was never sent (see `is_unsent`) is sent again at once and
+/// does not use up an attempt, up to `MAX_UNSENT_RESENDS` times in a row.
 async fn retry<F, Fut, T>(f: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
@@ -747,10 +802,17 @@ where
     const MAX_ATTEMPTS: u32 = 5;
 
     let mut delay = INITIAL_DELAY;
-    for attempt in 1..=MAX_ATTEMPTS {
+    let mut attempt = 1;
+    let mut unsent = 0;
+    loop {
         match f().await {
             Ok(v) => return Ok(v),
+            Err(e) if is_unsent(&e) && unsent < MAX_UNSENT_RESENDS => {
+                unsent += 1;
+                tracing::debug!("Request was never sent, sending it again: {:#}", e);
+            }
             Err(e) if is_retryable(&e) && attempt < MAX_ATTEMPTS => {
+                unsent = 0;
                 let sleep_for = delay_with_jitter(delay);
                 tracing::debug!(
                     "Transient error (attempt {}/{}), retrying in {:?}: {:#}",
@@ -761,11 +823,11 @@ where
                 );
                 tokio::time::sleep(sleep_for).await;
                 delay = (delay * 2).min(MAX_DELAY);
+                attempt += 1;
             }
             Err(e) => return Err(normalize_re_error(e)),
         }
     }
-    unreachable!()
 }
 
 /// Retries attempted after a failure on the execution stream or of the execution
@@ -871,6 +933,13 @@ fn is_transient_execution_status(code: TCode) -> bool {
     )
 }
 
+/// The first wait before re-attaching to an operation whose stream was lost.
+const INITIAL_RESUME_DELAY: Duration = Duration::from_secs(1);
+/// The longest wait between two attempts to re-attach: with the default 10
+/// attempts, attempts that fail at once are spread over about 180 s, so that
+/// a network path cut for minutes does not use them up in seconds.
+const MAX_RESUME_DELAY: Duration = Duration::from_secs(30);
+
 struct ExecutionStreamState<F> {
     /// Opens the message stream for the operation it is given.
     open: F,
@@ -879,8 +948,11 @@ struct ExecutionStreamState<F> {
     /// names the operation, and emptied again if the server loses it or finishes
     /// it with a transient failure.
     operation: Option<String>,
+    /// Retries of starting the execution: of a fresh `Execute`, and of running
+    /// the action again after the server lost it or failed it transiently.
     /// Per-action and never replenished, so a long enough action can exhaust it
-    /// on unrelated failures it made progress between.
+    /// on unrelated failures it made progress between. Re-attaching to a named
+    /// operation is bounded by `policy` instead.
     retries_left: u32,
     /// Resumes since the last message arrived. `WaitExecution` must respond
     /// immediately with the operation's current status, so a resume that yields
@@ -891,6 +963,30 @@ struct ExecutionStreamState<F> {
     /// The response has been delivered, so there is nothing left to read and
     /// reopening the call would only produce a second one.
     done: bool,
+    /// How to follow the named operation when its stream is lost.
+    policy: ReattachPolicy,
+    /// The server's address, for the error when the client gives up.
+    address: String,
+    /// When the last message arrived.
+    last_heard: tokio::time::Instant,
+    /// When the stream of the named operation was lost, while it is: from
+    /// then until a message arrives, the client re-attaches within `policy`.
+    lost_at: Option<tokio::time::Instant>,
+    /// Attempts to re-attach that failed since the loss.
+    failed_resumes: u32,
+    resume_delay: Duration,
+    /// The error of the last loss, for the error when the client gives up.
+    last_error: Option<String>,
+    /// Requests sent again in a row because they were never sent (`is_unsent`).
+    unsent: u32,
+}
+
+/// What to do after a call to open a stream failed.
+enum OpenFailed {
+    /// Wait on the stream that went quiet, as the server refused to re-attach.
+    WaitOn,
+    /// Open a stream again.
+    Retry,
 }
 
 /// Streams progress events for one action, resuming across a broken connection.
@@ -904,9 +1000,24 @@ struct ExecutionStreamState<F> {
 /// that report nothing at all. An operation the server finishes with a
 /// transient failure is also started over with `Execute`, and that does spend
 /// the budget.
+///
+/// Once the operation is named, its stream is also taken for lost when it
+/// hears nothing for `policy.progress_timeout`: a connection whose path died
+/// without a FIN or RST looks open until its keepalive runs out, and a server
+/// can stop feeding one stream while the connection lives, which no keepalive
+/// can see. The quiet stream is held, not closed, until another stream
+/// answers: it may only be slow, and a server may cancel an operation that no
+/// stream watches. A lost stream is re-attached for as long as `policy`
+/// allows, counted from the loss, so that a network path cut for minutes is
+/// ridden out.
+///
+/// A request that was never sent (`is_unsent`) is sent again at once on the
+/// pool's next channel, without spending any budget.
 fn execution_progress_stream<S, F, Fut>(
     open: F,
     cas_ttl_secs: i64,
+    policy: ReattachPolicy,
+    address: String,
 ) -> impl Stream<Item = anyhow::Result<ExecuteWithProgressResponse>>
 where
     S: Stream<Item = Result<Operation, tonic::Status>> + Unpin,
@@ -920,11 +1031,20 @@ where
         empty_resumes: 0,
         delay: INITIAL_DELAY,
         done: false,
+        policy,
+        address,
+        last_heard: tokio::time::Instant::now(),
+        lost_at: None,
+        failed_resumes: 0,
+        resume_delay: INITIAL_RESUME_DELAY,
+        last_error: None,
+        unsent: 0,
     };
 
+    // The stream read from, and a quiet stream held while re-attaching.
     futures::stream::try_unfold(
-        (None::<S>, state),
-        move |(mut stream, mut state)| async move {
+        (None::<S>, None::<S>, state),
+        move |(mut stream, mut held, mut state)| async move {
             loop {
                 if state.done {
                     return Ok(None);
@@ -932,31 +1052,77 @@ where
 
                 let live = match &mut stream {
                     Some(live) => live,
-                    None => match (state.open)(state.operation.clone()).await {
-                        Ok(opened) => stream.insert(opened),
-                        Err(err) => {
-                            let err = match &state.operation {
-                                Some(name) => {
-                                    err.context(format!("Failed to resume remote execution {name}"))
+                    None => {
+                        let bound = state.bound();
+                        let opening = (state.open)(state.operation.clone());
+                        let opened = match bound {
+                            Some(bound) => match tokio::time::timeout(bound, opening).await {
+                                Ok(opened) => opened,
+                                Err(_) => {
+                                    // Heard nothing: likely a connection that is dead
+                                    // but not closed yet, or a connect that never
+                                    // completes. A failed attempt, like a quiet read.
+                                    state.lose(silent(bound)).await?;
+                                    continue;
                                 }
-                                None => err.context("Failed to start remote execution"),
-                            };
-                            state.wait_to_retry(err).await?;
+                            },
+                            None => opening.await,
+                        };
+                        match opened {
+                            Ok(opened) => stream.insert(opened),
+                            Err(err) => {
+                                let err = match &state.operation {
+                                    Some(name) => err.context(format!(
+                                        "Failed to resume remote execution {name}"
+                                    )),
+                                    None => err.context("Failed to start remote execution"),
+                                };
+                                match state.open_failed(err, held.is_some()).await? {
+                                    OpenFailed::WaitOn => stream = held.take(),
+                                    OpenFailed::Retry => {
+                                        if state.operation.is_none() {
+                                            // The server lost the operation: nothing
+                                            // is left to wait for on the held stream.
+                                            held = None;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                let next = match state.bound() {
+                    Some(bound) => match tokio::time::timeout(bound, live.try_next()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            // Hold the first quiet stream, and drop a quiet
+                            // attempt to re-attach.
+                            if held.is_none() {
+                                held = stream.take();
+                            } else {
+                                stream = None;
+                            }
+                            state.lose(silent(bound)).await?;
                             continue;
                         }
                     },
+                    None => live.try_next().await,
                 };
 
-                match live.try_next().await {
+                match next {
                     Ok(Some(msg)) => {
+                        // Another stream answered: the held one is not needed.
+                        held = None;
                         if !msg.name.is_empty() {
                             state.operation = Some(msg.name.clone());
                         }
-                        state.empty_resumes = 0;
+                        state.heard();
                         match decode_execute_operation(msg, cas_ttl_secs) {
                             Ok(response) => {
                                 state.done = response.execute_response.is_some();
-                                return Ok(Some((response, (stream, state))));
+                                return Ok(Some((response, (stream, held, state))));
                             }
                             Err(err) => {
                                 let Some(code) = err
@@ -1012,15 +1178,95 @@ where
     )
 }
 
+/// The error of a stream, or an attempt to open one, that heard nothing for
+/// `bound`.
+fn silent(bound: Duration) -> anyhow::Error {
+    anyhow::anyhow!("no message for {} s", bound.as_secs())
+}
+
 impl<F> ExecutionStreamState<F> {
+    /// How long the next open or read may take, or `None` for no bound.
+    ///
+    /// Only a named operation is bounded: before the server names it, there
+    /// is nothing to re-attach to. Its stream is bounded by the progress
+    /// bound, and while it is lost, by what is left of the total bound too.
+    fn bound(&self) -> Option<Duration> {
+        self.operation.as_ref()?;
+        let Some(lost_at) = self.lost_at else {
+            return self.policy.progress_timeout;
+        };
+        let left = self.policy.timeout.saturating_sub(lost_at.elapsed());
+        Some(match self.policy.progress_timeout {
+            Some(progress_timeout) => progress_timeout.min(left),
+            None => left,
+        })
+    }
+
+    /// A message arrived: the stream is not lost.
+    fn heard(&mut self) {
+        self.last_heard = tokio::time::Instant::now();
+        self.empty_resumes = 0;
+        self.lost_at = None;
+        self.failed_resumes = 0;
+        self.resume_delay = INITIAL_RESUME_DELAY;
+        self.last_error = None;
+        self.unsent = 0;
+    }
+
+    /// A call to open a stream failed with `err`; `holding` says whether a
+    /// quiet stream of the operation is held.
+    async fn open_failed(
+        &mut self,
+        err: anyhow::Error,
+        holding: bool,
+    ) -> anyhow::Result<OpenFailed> {
+        if holding && self.operation.is_some() && self.refuses_reattach(&err) {
+            // The server will not re-attach (no `WaitExecution`, or
+            // permissions, say), and the held stream may only be quiet: wait
+            // on it as before, with no progress bound for this execution.
+            tracing::warn!(
+                "Remote execution {} was quiet for the progress bound and could not be \
+                 re-attached; waiting on its stream: {:#}",
+                self.operation.as_deref().unwrap_or_default(),
+                err
+            );
+            self.policy.progress_timeout = None;
+            self.lost_at = None;
+            self.failed_resumes = 0;
+            return Ok(OpenFailed::WaitOn);
+        }
+        self.wait_to_retry(err).await?;
+        Ok(OpenFailed::Retry)
+    }
+
+    /// Whether `err`, from an attempt to re-attach to the named operation,
+    /// says the server will not re-attach to it, rather than that the attempt
+    /// failed (retried) or that the server lost the operation (`NOT_FOUND`,
+    /// started over with `Execute`).
+    fn refuses_reattach(&self, err: &anyhow::Error) -> bool {
+        let code = status_code(err);
+        if code == Some(tonic::Code::Unimplemented) {
+            return true;
+        }
+        !(is_unsent(err)
+            || is_retryable(err)
+            || matches!(
+                code,
+                Some(tonic::Code::NotFound | tonic::Code::DeadlineExceeded)
+            ))
+    }
+
     /// Spends one retry and waits out the backoff, or gives the error back to the
     /// caller if the budget is spent or the failure is not worth another attempt.
     /// Retrying itself is the caller's job.
     async fn wait_to_retry(&mut self, err: anyhow::Error) -> anyhow::Result<()> {
-        let code = err
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<tonic::Status>())
-            .map(|status| status.code());
+        if is_unsent(&err) && self.unsent < MAX_UNSENT_RESENDS {
+            self.unsent += 1;
+            tracing::debug!("Request was never sent, sending it again: {:#}", err);
+            return Ok(());
+        }
+
+        let code = status_code(&err);
 
         // Only meaningful while resuming, where it means the server no longer
         // knows the operation and REAPI says to start over. Answering a fresh
@@ -1033,18 +1279,74 @@ impl<F> ExecutionStreamState<F> {
             );
         if operation_lost {
             self.operation = None;
+            self.lost_at = None;
+            self.failed_resumes = 0;
         }
 
-        let retryable = operation_lost
-            || is_retryable(&err)
-            // Only while resuming: starting over re-runs the action, and REAPI
-            // defines `DEADLINE_EXCEEDED` there as the action's own timeout.
-            || (self.operation.is_some() && code == Some(tonic::Code::DeadlineExceeded));
+        if self.operation.is_some() {
+            // Re-attaching to the named operation. `DEADLINE_EXCEEDED` here is
+            // the call's, not the action's.
+            if is_retryable(&err) || code == Some(tonic::Code::DeadlineExceeded) {
+                return self.lose(err).await;
+            }
+            return Err(err);
+        }
 
-        if !retryable {
+        if !(operation_lost || is_retryable(&err)) {
             return Err(err);
         }
         self.back_off(err).await
+    }
+
+    /// The stream of the named operation, or an attempt to re-attach to it,
+    /// was lost with `err`. Gives up when the bounds are spent, or waits
+    /// before the next attempt.
+    async fn lose(&mut self, err: anyhow::Error) -> anyhow::Result<()> {
+        match self.lost_at {
+            None => self.lost_at = Some(tokio::time::Instant::now()),
+            Some(_) => self.failed_resumes += 1,
+        }
+        self.last_error = Some(format!("{err:#}"));
+
+        let left = self.lost_at.map_or(Duration::ZERO, |lost_at| {
+            self.policy.timeout.saturating_sub(lost_at.elapsed())
+        });
+        let sleep_for = delay_with_jitter(self.resume_delay);
+        if self.failed_resumes >= self.policy.attempts || left <= sleep_for {
+            return Err(self.give_up());
+        }
+        self.resume_delay = (self.resume_delay * 2).min(MAX_RESUME_DELAY);
+
+        tracing::warn!(
+            "Lost the stream of remote execution {} ({} s since the last message); \
+             re-attaching in {:?} (attempt {}/{}): {:#}",
+            self.operation.as_deref().unwrap_or_default(),
+            self.last_heard.elapsed().as_secs(),
+            sleep_for,
+            self.failed_resumes + 1,
+            self.policy.attempts,
+            err
+        );
+        tokio::time::sleep(sleep_for).await;
+        Ok(())
+    }
+
+    /// The one-line error the action fails with when the bounds are spent.
+    fn give_up(&self) -> anyhow::Error {
+        REClientError {
+            code: TCode::UNAVAILABLE,
+            message: format!(
+                "Lost the remote execution {} on `{}`: nothing heard for {} s, and {} attempts \
+                 to re-attach failed; last error: {}",
+                self.operation.as_deref().unwrap_or_default(),
+                self.address,
+                self.last_heard.elapsed().as_secs(),
+                self.failed_resumes,
+                self.last_error.as_deref().unwrap_or("none"),
+            ),
+            group: TCodeReasonGroup::RE_CONNECTION,
+        }
+        .into()
     }
 
     /// Spends one retry and waits out the backoff, or gives the error back to the
@@ -1067,6 +1369,13 @@ impl<F> ExecutionStreamState<F> {
         tokio::time::sleep(sleep_for).await;
         Ok(())
     }
+}
+
+/// The code of the first `tonic::Status` in `err`'s chain.
+fn status_code(err: &anyhow::Error) -> Option<tonic::Code> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<tonic::Status>())
+        .map(|status| status.code())
 }
 
 impl REClient {
@@ -1227,8 +1536,13 @@ impl REClient {
             }
         };
 
-        let stream = execution_progress_stream(open, self.runtime_opts.cas_ttl_secs)
-            .map_err(normalize_re_error);
+        let stream = execution_progress_stream(
+            open,
+            self.runtime_opts.cas_ttl_secs,
+            self.runtime_opts.reattach,
+            self.engine_address.clone(),
+        )
+        .map_err(normalize_re_error);
 
         // We fill in the action digest a little later here. We do it this way so we don't have to
         // clone the execute_request into every future we create above.
@@ -2469,7 +2783,10 @@ mod tests {
             }
         };
 
-        let events = execution_progress_stream(open, 0).collect().await;
+        let events =
+            execution_progress_stream(open, 0, ReattachPolicy::default(), "grpc://test".to_owned())
+                .collect()
+                .await;
         let calls = calls.lock().unwrap().clone();
         (events, calls)
     }
@@ -2915,6 +3232,7 @@ mod tests {
             cas_ttl_secs: 0,
             find_missing_blobs_batch_size: 100,
             batch_read_zstd: false,
+            reattach: ReattachPolicy::default(),
         }
     }
 

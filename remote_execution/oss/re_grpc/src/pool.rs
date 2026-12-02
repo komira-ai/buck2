@@ -57,6 +57,18 @@ pub struct ChannelConfig {
     grpc_keepalive_time_secs: Option<u64>,
     grpc_keepalive_timeout_secs: Option<u64>,
     grpc_keepalive_while_idle: Option<bool>,
+    transport: Transport,
+}
+
+/// How a channel reaches its host.
+#[derive(Clone)]
+enum Transport {
+    /// TCP, the only transport outside of tests.
+    Tcp,
+    /// In-memory connections of a test's stand-in network, which a test can
+    /// cut without closing them.
+    #[cfg(test)]
+    StandIn(crate::client::stand_in::Network),
 }
 
 fn substitute_env_vars(s: &str) -> anyhow::Result<String> {
@@ -101,7 +113,25 @@ impl ChannelConfig {
             grpc_keepalive_time_secs: opts.grpc_keepalive_time_secs,
             grpc_keepalive_timeout_secs: opts.grpc_keepalive_timeout_secs,
             grpc_keepalive_while_idle: opts.grpc_keepalive_while_idle,
+            transport: Transport::Tcp,
         })
+    }
+
+    /// A plain-text configuration whose channels connect through a test's
+    /// stand-in network, with the given HTTP/2 keepalive interval and timeout.
+    #[cfg(test)]
+    pub(crate) fn stand_in(
+        network: crate::client::stand_in::Network,
+        keepalive_time_secs: u64,
+        keepalive_timeout_secs: u64,
+    ) -> Self {
+        Self {
+            tls_config: None,
+            grpc_keepalive_time_secs: Some(keepalive_time_secs),
+            grpc_keepalive_timeout_secs: Some(keepalive_timeout_secs),
+            grpc_keepalive_while_idle: None,
+            transport: Transport::StandIn(network),
+        }
     }
 
     async fn create_tls_config(opts: &Buck2OssReConfiguration) -> anyhow::Result<ClientTlsConfig> {
@@ -203,7 +233,15 @@ fn create_endpoint(
 }
 
 /// Create a lazy channel from an endpoint.
-fn channel_from_endpoint(endpoint: &tonic::transport::Endpoint) -> Channel {
+fn channel_from_endpoint(endpoint: &tonic::transport::Endpoint, transport: &Transport) -> Channel {
+    match transport {
+        Transport::Tcp => tcp_channel_from_endpoint(endpoint),
+        #[cfg(test)]
+        Transport::StandIn(network) => endpoint.connect_with_connector_lazy(network.connector()),
+    }
+}
+
+fn tcp_channel_from_endpoint(endpoint: &tonic::transport::Endpoint) -> Channel {
     // Since we are creating the HttpConnector ourselves, any TCP
     // settings (tcp_nodelay, tcp_keepalive, connect_timeout), need to
     // be set here instead of on the endpoint
@@ -219,7 +257,7 @@ fn channel_from_endpoint(endpoint: &tonic::transport::Endpoint) -> Channel {
 
 pub fn create_channel(config: &ChannelConfig, address: &str) -> Result<Channel, anyhow::Error> {
     let endpoint = create_endpoint(config, address)?;
-    Ok(channel_from_endpoint(&endpoint))
+    Ok(channel_from_endpoint(&endpoint, &config.transport))
 }
 
 /// A response body wrapper that holds a semaphore permit until the body is fully consumed or dropped.
@@ -362,6 +400,7 @@ impl HostPoolInner {
 struct HostPool {
     inner: Mutex<HostPoolInner>,
     endpoint: tonic::transport::Endpoint,
+    transport: Transport,
     max_connections: usize,
     max_concurrency_per_connection: usize,
 }
@@ -369,13 +408,14 @@ struct HostPool {
 impl HostPool {
     fn new(
         endpoint: tonic::transport::Endpoint,
+        transport: Transport,
         min_connections: usize,
         max_connections: usize,
         max_concurrency_per_connection: usize,
     ) -> Self {
         let channel_states: Vec<_> = (0..min_connections)
             .map(|_| {
-                let channel = channel_from_endpoint(&endpoint);
+                let channel = channel_from_endpoint(&endpoint, &transport);
                 PooledChannelState::new(channel, max_concurrency_per_connection)
             })
             .collect();
@@ -386,6 +426,7 @@ impl HostPool {
                 next_index: 0,
             }),
             endpoint,
+            transport,
             max_connections,
             max_concurrency_per_connection,
         }
@@ -411,7 +452,7 @@ impl HostPool {
 
         // All channels at capacity - create new if allowed
         if num_channels < self.max_connections {
-            let channel = channel_from_endpoint(&self.endpoint);
+            let channel = channel_from_endpoint(&self.endpoint, &self.transport);
             let state = PooledChannelState::new(channel, self.max_concurrency_per_connection);
             let pooled = PooledChannel::new(state.channel.clone(), state.semaphore.clone());
             inner.channels.push(state);
@@ -459,6 +500,7 @@ impl ChannelPool {
                         .with_context(|| format!("Failed to create endpoint for {}", address))?;
                     let host_pool = HostPool::new(
                         endpoint,
+                        self.channel_config.transport.clone(),
                         self.config.min_connections,
                         self.config.max_connections,
                         self.config.max_concurrency_per_connection,
