@@ -258,6 +258,9 @@ pub(crate) enum WaitMode {
     Unimplemented,
     /// `UNAVAILABLE`, every time.
     Unavailable,
+    /// `PERMISSION_DENIED`, as a server whose policy lets a client execute
+    /// but not wait on an operation answers.
+    Denied,
 }
 
 /// What the stand-in farm does.
@@ -296,6 +299,39 @@ struct FarmState {
     batch_read_calls: usize,
     /// Blobs the farm took in full from a `Write`.
     written: Vec<Vec<u8>>,
+    /// Open `Execute` and `WaitExecution` streams.
+    watchers: usize,
+    /// Whether a running operation was ever left with no open stream: a
+    /// server may cancel such an operation.
+    left_unwatched: bool,
+}
+
+/// Counts one open `Execute` or `WaitExecution` stream for as long as it
+/// lives.
+struct Watcher {
+    farm: Farm,
+    done: watch::Receiver<bool>,
+}
+
+impl Watcher {
+    fn new(farm: &Farm, done: &watch::Receiver<bool>) -> Self {
+        farm.state().watchers += 1;
+        Self {
+            farm: farm.clone(),
+            done: done.clone(),
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let finished = *self.done.borrow();
+        let mut state = self.farm.state();
+        state.watchers -= 1;
+        if state.watchers == 0 && !finished {
+            state.left_unwatched = true;
+        }
+    }
 }
 
 /// The stand-in farm: the Execution and ByteStream services.
@@ -346,6 +382,11 @@ impl Farm {
         self.state().written.clone()
     }
 
+    /// Whether a running operation was ever left with no open stream.
+    pub(crate) fn left_unwatched(&self) -> bool {
+        self.state().left_unwatched
+    }
+
     /// Forgets the running operation, as a farm that lost it does: a
     /// `WaitExecution` for it is `NOT_FOUND`, and the next `Execute` runs the
     /// action again.
@@ -378,6 +419,7 @@ impl Farm {
 
     fn operations(&self, name: String, done: watch::Receiver<bool>) -> OperationStream {
         let progress = self.config.progress;
+        let watcher = Watcher::new(self, &done);
         futures::stream::unfold(Some((done, true)), move |state| {
             let name = name.clone();
             async move {
@@ -400,6 +442,10 @@ impl Farm {
                 let next = if is_done { None } else { Some((done, false)) };
                 Some((Ok(operation(&name, is_done)), next))
             }
+        })
+        .map(move |item| {
+            let _counted = &watcher;
+            item
         })
         .boxed()
     }
@@ -476,6 +522,9 @@ impl Execution for Farm {
                 return Err(Status::unimplemented("WaitExecution is not implemented"));
             }
             WaitMode::Unavailable => return Err(Status::unavailable("the farm is draining")),
+            WaitMode::Denied => {
+                return Err(Status::permission_denied("waiting is not allowed here"));
+            }
         }
         let name = request.into_inner().name;
         let run = {

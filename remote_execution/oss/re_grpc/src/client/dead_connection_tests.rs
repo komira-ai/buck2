@@ -25,6 +25,7 @@ use tokio::time::Instant;
 use super::InjectHeadersInterceptor;
 use super::RECapabilities;
 use super::REClient;
+use super::reattach::ReattachPolicy;
 use super::stand_in;
 use super::stand_in::FarmConfig;
 use super::stand_in::WaitMode;
@@ -79,7 +80,26 @@ fn client_with_pool(
     keepalive: (u64, u64),
     connections: usize,
 ) -> REClient {
-    let runtime_opts = test_re_runtime_opts();
+    build_client(network, keepalive, ReattachPolicy::default(), connections)
+}
+
+/// A client that follows lost executions by `reattach`.
+fn client_with(
+    network: &stand_in::Network,
+    keepalive: (u64, u64),
+    reattach: ReattachPolicy,
+) -> REClient {
+    build_client(network, keepalive, reattach, 1)
+}
+
+fn build_client(
+    network: &stand_in::Network,
+    keepalive: (u64, u64),
+    reattach: ReattachPolicy,
+    connections: usize,
+) -> REClient {
+    let mut runtime_opts = test_re_runtime_opts();
+    runtime_opts.reattach = reattach;
     let pool = ChannelPool::new(
         PoolConfig {
             min_connections: connections,
@@ -561,6 +581,195 @@ async fn upload_survives_silent_death() -> anyhow::Result<()> {
         Instant::now() - cut <= Duration::from_secs(41),
         "keepalive bound"
     );
+    Ok(())
+}
+
+/// With no attempts allowed, the first loss fails the execution, with the
+/// same line.
+#[tokio::test(start_paused = true)]
+async fn execution_fails_at_the_first_loss_without_attempts() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), Some(PROGRESS), WaitMode::Answer),
+        Vec::new(),
+    );
+    let policy = ReattachPolicy {
+        attempts: 0,
+        ..ReattachPolicy::default()
+    };
+    let client = client_with(&network, DEFAULT_KEEPALIVE, policy);
+    let reader = start_execution(&client).await?;
+
+    tokio::time::sleep(Duration::from_secs(95)).await;
+    network.cut();
+    let seen = finish(reader).await;
+
+    let (_, last) = seen.last().expect("the stream ended");
+    let Event::Failed(message) = last else {
+        panic!("the execution did not fail: {seen:?}");
+    };
+    assert!(
+        message.contains("0 attempts to re-attach failed"),
+        "the error gives the attempts: {message}"
+    );
+    assert!(
+        message.contains(FARM),
+        "the error names the farm: {message}"
+    );
+    assert_eq!(farm.wait_calls().len(), 0);
+    Ok(())
+}
+
+/// With the progress bound off, a stream that fails with a transport error
+/// is still re-attached.
+#[tokio::test(start_paused = true)]
+async fn execution_reattaches_after_an_error_without_the_progress_bound() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), Some(PROGRESS), WaitMode::Answer),
+        Vec::new(),
+    );
+    let policy = ReattachPolicy {
+        progress_timeout: None,
+        ..ReattachPolicy::default()
+    };
+    let client = client_with(&network, DEFAULT_KEEPALIVE, policy);
+    let reader = start_execution(&client).await?;
+
+    tokio::time::sleep(Duration::from_secs(95)).await;
+    network.cut();
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert_eq!(farm.execute_calls().len(), 1);
+    assert_eq!(farm.wait_calls().len(), 1);
+    Ok(())
+}
+
+/// A stream that was quiet for longer than the total bound, on a server that
+/// sends only stage changes and with the progress bound off, and that then
+/// fails with a transport error, still gets its attempts: the total bound
+/// counts from the loss, not from the last message.
+#[tokio::test(start_paused = true)]
+async fn a_long_quiet_stream_that_then_fails_is_reattached() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(1800), None, WaitMode::Answer),
+        Vec::new(),
+    );
+    let policy = ReattachPolicy {
+        progress_timeout: None,
+        ..ReattachPolicy::default()
+    };
+    let client = client_with(&network, DEFAULT_KEEPALIVE, policy);
+    let reader = start_execution(&client).await?;
+
+    tokio::time::sleep(Duration::from_secs(1200)).await;
+    network.cut();
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert_eq!(farm.execute_calls().len(), 1, "the action was sent once");
+    assert_eq!(farm.wait_calls().len(), 1, "and re-attached once");
+    assert_eq!(farm.runs(), 1);
+    Ok(())
+}
+
+/// On a server that sends only stage changes, every progress bound re-attaches,
+/// and the quiet stream stays open until the new one answers: the running
+/// operation never has no stream watching it, which a server may take as the
+/// client having gone and cancel it.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_operation_is_never_left_unwatched() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), None, WaitMode::Answer),
+        Vec::new(),
+    );
+    let client = client(&network, DEFAULT_KEEPALIVE);
+    let reader = start_execution(&client).await?;
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert!(
+        !farm.wait_calls().is_empty(),
+        "the quiet stream was re-attached"
+    );
+    assert!(
+        !farm.left_unwatched(),
+        "the operation was left with no open stream"
+    );
+    assert_eq!(farm.execute_calls().len(), 1);
+    assert_eq!(farm.runs(), 1);
+    Ok(())
+}
+
+/// A server that refuses WaitExecution (here PERMISSION_DENIED) while the
+/// stream is only quiet: the client waits on that stream, as without the
+/// progress bound, and the action completes rather than failing.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_stream_is_kept_when_wait_execution_is_refused() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), None, WaitMode::Denied),
+        Vec::new(),
+    );
+    let client = client(&network, DEFAULT_KEEPALIVE);
+    let reader = start_execution(&client).await?;
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert_eq!(
+        farm.wait_calls().len(),
+        1,
+        "tried once, then no more progress bound"
+    );
+    assert_eq!(farm.execute_calls().len(), 1);
+    assert!(!farm.left_unwatched());
+    Ok(())
+}
+
+/// A server without WaitExecution, while the stream is only quiet: the client
+/// waits on that stream rather than sending the Execute again.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_stream_is_kept_when_wait_execution_is_unimplemented() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), None, WaitMode::Unimplemented),
+        Vec::new(),
+    );
+    let client = client(&network, DEFAULT_KEEPALIVE);
+    let reader = start_execution(&client).await?;
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert_eq!(farm.wait_calls().len(), 1, "tried once");
+    assert_eq!(
+        farm.execute_calls().len(),
+        1,
+        "the Execute was not sent again"
+    );
+    assert_eq!(farm.runs(), 1);
+    Ok(())
+}
+
+/// The farm forgets an operation whose stream is quiet: the re-attach is
+/// NOT_FOUND, so the client sends the action again and gets the new run's
+/// result, leaving the stream of the forgotten operation.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_operation_the_farm_forgot_is_sent_again() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), None, WaitMode::Answer),
+        Vec::new(),
+    );
+    let client = client(&network, DEFAULT_KEEPALIVE);
+    let reader = start_execution(&client).await?;
+
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    farm.forget();
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert!(
+        !farm.wait_calls().is_empty(),
+        "re-attached, answered NOT_FOUND"
+    );
+    assert_eq!(farm.execute_calls().len(), 2);
+    assert_eq!(farm.runs(), 2);
     Ok(())
 }
 
