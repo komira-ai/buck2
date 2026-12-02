@@ -940,7 +940,7 @@ fn is_transient_execution_status(code: TCode) -> bool {
 /// The first wait before re-attaching to an operation whose stream was lost.
 const INITIAL_RESUME_DELAY: Duration = Duration::from_secs(1);
 /// The longest wait between two attempts to re-attach: with the default 10
-/// attempts, attempts that fail at once are spread over about 150 s, so that
+/// attempts, attempts that fail at once are spread over about 180 s, so that
 /// a network path cut for minutes does not use them up in seconds.
 const MAX_RESUME_DELAY: Duration = Duration::from_secs(30);
 
@@ -1062,7 +1062,13 @@ where
                         let opened = match bound {
                             Some(bound) => match tokio::time::timeout(bound, opening).await {
                                 Ok(opened) => opened,
-                                Err(_) => Err(silent(bound)),
+                                Err(_) => {
+                                    // Heard nothing: likely a connection that is dead
+                                    // but not closed yet, or a connect that never
+                                    // completes. A failed attempt, like a quiet read.
+                                    state.lose(silent(bound)).await?;
+                                    continue;
+                                }
                             },
                             None => opening.await,
                         };
@@ -1077,7 +1083,13 @@ where
                                 };
                                 match state.open_failed(err, held.is_some()).await? {
                                     OpenFailed::WaitOn => stream = held.take(),
-                                    OpenFailed::Retry => {}
+                                    OpenFailed::Retry => {
+                                        if state.operation.is_none() {
+                                            // The server lost the operation: nothing
+                                            // is left to wait for on the held stream.
+                                            held = None;
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -1212,10 +1224,10 @@ impl<F> ExecutionStreamState<F> {
         err: anyhow::Error,
         holding: bool,
     ) -> anyhow::Result<OpenFailed> {
-        if holding && !self.may_retry(&err) {
-            // The server refuses to re-attach (permissions, say), and the
-            // held stream may only be quiet: wait on it as before, with no
-            // progress bound for this execution.
+        if holding && self.operation.is_some() && self.refuses_reattach(&err) {
+            // The server will not re-attach (no `WaitExecution`, or
+            // permissions, say), and the held stream may only be quiet: wait
+            // on it as before, with no progress bound for this execution.
             tracing::warn!(
                 "Remote execution {} was quiet for the progress bound and could not be \
                  re-attached; waiting on its stream: {:#}",
@@ -1231,20 +1243,21 @@ impl<F> ExecutionStreamState<F> {
         Ok(OpenFailed::Retry)
     }
 
-    /// Whether `wait_to_retry` would try again after `err`.
-    fn may_retry(&self, err: &anyhow::Error) -> bool {
+    /// Whether `err`, from an attempt to re-attach to the named operation,
+    /// says the server will not re-attach to it, rather than that the attempt
+    /// failed (retried) or that the server lost the operation (`NOT_FOUND`,
+    /// started over with `Execute`).
+    fn refuses_reattach(&self, err: &anyhow::Error) -> bool {
         let code = status_code(err);
-        is_unsent(err)
+        if code == Some(tonic::Code::Unimplemented) {
+            return true;
+        }
+        !(is_unsent(err)
             || is_retryable(err)
-            || (self.operation.is_some()
-                && matches!(
-                    code,
-                    Some(
-                        tonic::Code::NotFound
-                            | tonic::Code::Unimplemented
-                            | tonic::Code::DeadlineExceeded
-                    )
-                ))
+            || matches!(
+                code,
+                Some(tonic::Code::NotFound | tonic::Code::DeadlineExceeded)
+            ))
     }
 
     /// Spends one retry and waits out the backoff, or gives the error back to the

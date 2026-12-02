@@ -43,11 +43,13 @@ Keys supported include:
   before buck2 takes it for lost (default 60; 0 turns this bound off). A lost
   stream, or one that fails with a transport error, is re-attached to its
   operation with `WaitExecution`, so the action is not run again; the quiet
-  stream is kept open until the new one answers. Only an operation the server
-  no longer knows, or a server without `WaitExecution`, gets the `Execute` sent
-  again. Servers commonly send each open stream its operation every 30 s, and
-  `WaitExecution` answers at once, so on a live connection this bound costs at
-  most one quick call per bound.
+  stream is kept open until the new one answers, and if the server will not
+  re-attach to it (no `WaitExecution`, or a permission error), buck2 waits on
+  it as before. Only an operation the server no longer knows, or a lost stream
+  on a server without `WaitExecution`, gets the `Execute` sent again. Servers
+  commonly send each open stream its operation every 30 s, so a live stream
+  never hits this bound; on a server that sends only stage changes it costs one
+  `WaitExecution`, answered at once, per bound and a second.
 - `execute_reattach_attempts` - how many attempts to re-attach may fail in a row
   before the action fails (default 10; 0 fails it at the first loss).
 - `execute_reattach_timeout_secs` - how long, in seconds from the loss of its

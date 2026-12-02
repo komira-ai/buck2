@@ -243,10 +243,11 @@ async fn execution_survives_silent_death(keepalive: (u64, u64)) -> anyhow::Resul
         .wait_calls()
         .first()
         .expect("the client re-attached with WaitExecution");
-    // Detected within the 60 s progress bound of the last message, which
-    // came at most 30 s before the cut; re-attached within one more bound
-    // (the first attempt may still go to the dead connection) and the
-    // backoffs of two attempts (1 s and 2 s, each with up to 50 ms jitter).
+    // Detected by keepalive or by the 60 s progress bound of the last
+    // message, which came at most 30 s before the cut; re-attached within one
+    // more bound (an attempt made while the dead connection is still open
+    // waits on it until keepalive closes it) and the backoffs of two attempts
+    // (1 s and 2 s, each with up to 50 ms jitter).
     assert!(
         reattached - cut <= Duration::from_secs(2 * 60 + 4),
         "re-attached {:?} after the cut",
@@ -271,7 +272,8 @@ async fn execution_survives_silent_death_with_default_keepalive() -> anyhow::Res
 }
 
 /// With 60 s for a PING's answer the dead connection is still open when the
-/// progress bound runs out: the re-attach must not stay on it.
+/// progress bound runs out: the first attempt to re-attach waits on it until
+/// keepalive closes it, and the next one goes out on a new connection.
 #[tokio::test(start_paused = true)]
 async fn execution_survives_silent_death_with_slow_uplink_keepalive() -> anyhow::Result<()> {
     execution_survives_silent_death(SLOW_UPLINK_KEEPALIVE).await
@@ -722,6 +724,55 @@ async fn a_quiet_stream_is_kept_when_wait_execution_is_refused() -> anyhow::Resu
     Ok(())
 }
 
+/// A server without WaitExecution, while the stream is only quiet: the client
+/// waits on that stream rather than sending the Execute again.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_stream_is_kept_when_wait_execution_is_unimplemented() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), None, WaitMode::Unimplemented),
+        Vec::new(),
+    );
+    let client = client(&network, DEFAULT_KEEPALIVE);
+    let reader = start_execution(&client).await?;
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert_eq!(farm.wait_calls().len(), 1, "tried once");
+    assert_eq!(
+        farm.execute_calls().len(),
+        1,
+        "the Execute was not sent again"
+    );
+    assert_eq!(farm.runs(), 1);
+    Ok(())
+}
+
+/// The farm forgets an operation whose stream is quiet: the re-attach is
+/// NOT_FOUND, so the client sends the action again and gets the new run's
+/// result, leaving the stream of the forgotten operation.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_operation_the_farm_forgot_is_sent_again() -> anyhow::Result<()> {
+    let (network, farm) = stand_in::start(
+        farm(Duration::from_secs(600), None, WaitMode::Answer),
+        Vec::new(),
+    );
+    let client = client(&network, DEFAULT_KEEPALIVE);
+    let reader = start_execution(&client).await?;
+
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    farm.forget();
+    let seen = finish(reader).await;
+
+    assert_completed_once(&seen);
+    assert!(
+        !farm.wait_calls().is_empty(),
+        "re-attached, answered NOT_FOUND"
+    );
+    assert_eq!(farm.execute_calls().len(), 2);
+    assert_eq!(farm.runs(), 2);
+    Ok(())
+}
+
 /// How many channels the pool of the front-end update tests holds: more than
 /// the 5 attempts that `retry` gives an error the server saw.
 const UPDATE_CHANNELS: usize = 8;
@@ -819,7 +870,9 @@ async fn execute_goes_through_a_front_end_update() -> anyhow::Result<()> {
         .expect("the Execute was still waiting after an hour")
         .expect("a first message");
 
-    assert!(first.is_ok(), "the Execute failed: {first:?}");
+    if let Err(e) = &first {
+        panic!("the Execute failed: {e:#}");
+    }
     assert_eq!(
         farm.execute_calls().len(),
         before + 1,
