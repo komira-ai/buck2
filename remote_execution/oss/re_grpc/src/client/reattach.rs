@@ -12,6 +12,8 @@
 
 use std::time::Duration;
 
+use buck2_re_configuration::Buck2OssReConfiguration;
+
 /// How the client follows a named operation whose stream is lost: one that
 /// fails with a transport error, or that goes quiet for longer than the
 /// progress bound. Set under `[buck2_re_client]`.
@@ -42,6 +44,15 @@ impl ReattachPolicy {
     const DEFAULT_PROGRESS_TIMEOUT_SECS: u64 = 60;
     const DEFAULT_ATTEMPTS: u32 = 10;
     const DEFAULT_TIMEOUT_SECS: u64 = 300;
+
+    /// The policy the `execute_*` keys of `[buck2_re_client]` give.
+    pub(crate) fn from_re_config(opts: &Buck2OssReConfiguration) -> Self {
+        Self::from_config(
+            opts.execute_progress_timeout_secs,
+            opts.execute_reattach_attempts,
+            opts.execute_reattach_timeout_secs,
+        )
+    }
 
     /// The policy for the given `[buck2_re_client]` values; a progress timeout
     /// of 0 turns the progress bound off.
@@ -90,6 +101,35 @@ mod tests {
         assert_eq!(
             ReattachPolicy::from_config(Some(45), None, None).progress_timeout,
             Some(Duration::from_secs(45))
+        );
+    }
+
+    #[test]
+    fn reattach_policy_from_re_config() {
+        assert_eq!(
+            ReattachPolicy::from_re_config(&Buck2OssReConfiguration::default()),
+            ReattachPolicy::default()
+        );
+        assert_eq!(
+            ReattachPolicy::from_re_config(&Buck2OssReConfiguration {
+                execute_progress_timeout_secs: Some(45),
+                execute_reattach_attempts: Some(3),
+                execute_reattach_timeout_secs: Some(120),
+                ..Default::default()
+            }),
+            ReattachPolicy {
+                progress_timeout: Some(Duration::from_secs(45)),
+                attempts: 3,
+                timeout: Duration::from_secs(120),
+            }
+        );
+        assert_eq!(
+            ReattachPolicy::from_re_config(&Buck2OssReConfiguration {
+                execute_progress_timeout_secs: Some(0),
+                ..Default::default()
+            })
+            .progress_timeout,
+            None
         );
     }
 }

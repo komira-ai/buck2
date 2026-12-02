@@ -358,11 +358,7 @@ impl REClientBuilder {
                 batch_read_zstd: capabilities
                     .supported_compressors
                     .contains(&Compressor::Zstd),
-                reattach: ReattachPolicy::from_config(
-                    opts.execute_progress_timeout_secs,
-                    opts.execute_reattach_attempts,
-                    opts.execute_reattach_timeout_secs,
-                ),
+                reattach: ReattachPolicy::from_re_config(opts),
             },
             capabilities,
             names,

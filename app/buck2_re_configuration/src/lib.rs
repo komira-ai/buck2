@@ -757,6 +757,37 @@ mod tests {
     }
 
     #[test]
+    fn test_the_reattach_keys_are_read() -> buck2_error::Result<()> {
+        let read = |config: &str| -> buck2_error::Result<_> {
+            let config = parse(&[("config", config)], "config")?;
+            let c = Buck2OssReConfiguration::from_legacy_config(&config)?;
+            Ok((
+                c.execute_progress_timeout_secs,
+                c.execute_reattach_attempts,
+                c.execute_reattach_timeout_secs,
+            ))
+        };
+        assert_eq!(read("")?, (None, None, None));
+        assert_eq!(
+            read(
+                "[buck2_re_client]\n\
+                 execute_progress_timeout_secs = 45\n\
+                 execute_reattach_attempts = 3\n\
+                 execute_reattach_timeout_secs = 120"
+            )?,
+            (Some(45), Some(3), Some(120))
+        );
+        // 0 is a value (it turns the progress bound off), not an absent key.
+        assert_eq!(
+            read("[buck2_re_client]\nexecute_progress_timeout_secs = 0")?,
+            (Some(0), None, None)
+        );
+        assert!(read("[buck2_re_client]\nexecute_reattach_attempts = many").is_err());
+        assert!(read("[buck2_re_client]\nexecute_reattach_timeout_secs = -1").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_the_internal_client_needs_no_address() -> buck2_error::Result<()> {
         let config = parse(&[("config", "")], "config")?;
         assert!(
