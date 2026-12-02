@@ -1,0 +1,51 @@
+name: Fork CI re_grpc red and green
+on:
+  push:
+    branches:
+      - 'komira/ci-**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs the remote_execution unit tests (and, on the commits that carry a
+# change, its lint) at each commit named below, so one run shows a test
+# failing on the commit that only adds it and passing on the commit with the
+# change.
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: upstream-based tests only (62c4ca3d3a)
+            sha: 62c4ca3d3a3c5c9497083fe36ae35fcc0420981e
+            lint: false
+          - name: upstream-based with change (818632220b)
+            sha: 818632220bc87e1d303053b82e0705470f7ef9e0
+            lint: true
+          - name: fork-main-based tests only (12622d595b)
+            sha: 12622d595bd4d2eefe919d0a24e8e05c624f53b2
+            lint: false
+          - name: fork-main-based with change (fd718d92b9)
+            sha: fd718d92b9b7fa659ddb8a498ec894ad75930c4b
+            lint: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+      with:
+        ref: ${{ matrix.sha }}
+    - uses: ./.github/actions/setup_cargo_env
+      with:
+        components: clippy
+    - uses: swatinem/rust-cache@v2
+      with:
+        prefix-key: re-grpc-red-green
+        cache-on-failure: true
+    - name: Lint the crates the change touches
+      if: matrix.lint
+      run: cargo clippy --locked -p remote_execution -p buck2_re_configuration --profile=test --tests -- --deny=warnings
+    - name: Run the remote_execution unit tests
+      run: cargo test --locked -p remote_execution --lib --no-fail-fast
