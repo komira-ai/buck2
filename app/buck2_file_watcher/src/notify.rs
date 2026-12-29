@@ -414,6 +414,99 @@ mod tests {
         assert!(state.missed_events);
     }
 
+    fn notify_error(root: &ProjectRoot, paths: &[&str]) -> notify::Error {
+        let error = notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        paths.iter().fold(error, |error, path| {
+            let path = root.resolve(ProjectRelativePath::new(path).unwrap());
+            error.add_path(path.into_abs_path_buf().into_path_buf())
+        })
+    }
+
+    fn ignoring(spec: &str) -> BuckFixedSortedMap<CellName, IgnoreSet> {
+        BuckFixedSortedMap::from_iter([(
+            CellName::testing_new("root"),
+            IgnoreSet::from_ignore_spec(spec, true).unwrap(),
+        )])
+    }
+
+    fn assert_fails_with_notify_error(result: buck2_error::Result<()>) {
+        let error = result.expect_err("the error must fail the next command");
+        assert!(
+            error.has_tag(buck2_error::ErrorTag::NotifyWatcher),
+            "the notify error itself must be returned, got: {error:?}"
+        );
+    }
+
+    /// A directory the watcher cannot read under buck-out, ours or another isolation dir's,
+    /// holds nothing buck2 reads: the error is dropped like an event there, without being
+    /// counted, and the next sync keeps the incremental state.
+    #[test]
+    fn error_about_paths_under_buck_out_is_dropped() {
+        let (root, cells, ignores, _t) = fixture();
+        let mut state = NotifyFileData::new();
+        let error = notify_error(&root, &["buck-out/v2/tmp/shut", "buck-out/other-iso/gen"]);
+        state.process(Err(error), &root, &cells, &ignores).unwrap();
+        assert_eq!(state.ignored, 0);
+        assert!(state.events.is_empty());
+        let (stats, changes) = state.sync();
+        assert!(
+            changes.is_some(),
+            "an ignored error must not drop the tracker"
+        );
+        assert!(!stats.fresh_instance);
+    }
+
+    /// An unreadable directory a test makes inside an ignored tree (here `.zig-cache`) must
+    /// not fail the next command: the error is counted as ignored events are, once per path.
+    #[test]
+    fn error_about_paths_matching_ignore_spec_is_counted_as_ignored() {
+        let (root, cells, _, _t) = fixture();
+        let ignores = ignoring(".zig-cache");
+        let mut state = NotifyFileData::new();
+        let error = notify_error(&root, &[".zig-cache/tmp/a/shut", ".zig-cache/tmp/b"]);
+        state.process(Err(error), &root, &cells, &ignores).unwrap();
+        assert_eq!(state.ignored, 2);
+        assert!(state.events.is_empty());
+        let (stats, changes) = state.sync();
+        assert!(
+            changes.is_some(),
+            "an ignored error must not drop the tracker"
+        );
+        assert!(!stats.fresh_instance);
+    }
+
+    /// Events about a watched path may have been lost, so an error that names one still
+    /// fails the next command, even when its other paths are ignored, and counts nothing.
+    #[test]
+    fn error_with_one_watched_path_fails() {
+        let (root, cells, _, _t) = fixture();
+        let ignores = ignoring(".zig-cache");
+        let mut state = NotifyFileData::new();
+        let error = notify_error(&root, &["buck-out/v2/x", ".zig-cache/tmp/a", "src/lib"]);
+        assert_fails_with_notify_error(state.process(Err(error), &root, &cells, &ignores));
+        assert_eq!(state.ignored, 0);
+    }
+
+    /// An error that names no path cannot be shown to be about ignored paths only.
+    #[test]
+    fn error_with_no_paths_fails() {
+        let (root, cells, ignores, _t) = fixture();
+        let mut state = NotifyFileData::new();
+        let error = notify::Error::generic("watch lost");
+        assert_fails_with_notify_error(state.process(Err(error), &root, &cells, &ignores));
+    }
+
+    /// A path outside the project cannot be matched against an ignore spec: the notify error
+    /// is returned as it is, not an error about the path.
+    #[test]
+    fn error_with_path_outside_project_fails() {
+        let (root, cells, ignores, _t) = fixture();
+        let mut state = NotifyFileData::new();
+        let outside = root.root().as_path().parent().unwrap().join("elsewhere");
+        let error = notify_error(&root, &["buck-out/v2/x"]).add_path(outside);
+        assert_fails_with_notify_error(state.process(Err(error), &root, &cells, &ignores));
+    }
+
     /// Missed events: the sync result carries no tracker (the daemon starts over) and the stats
     /// surface the fresh instance the same way watchman's path does.
     #[test]
